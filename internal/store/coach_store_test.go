@@ -1,0 +1,140 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestCoachStoreContract(t *testing.T) {
+	for name, st := range testStores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			uid := fmt.Sprintf("coach-test-%d", time.Now().UnixNano())
+			email := uid + "@Example.com"
+			if _, err := st.UpsertUser(ctx, User{UID: uid, Email: email, DisplayName: "Pat Doe"}); err != nil {
+				t.Fatal(err)
+			}
+			if u, err := st.FindUserByEmail(ctx, uid+"@example.COM"); err != nil || u.UID != uid {
+				t.Fatalf("find by email: %v %+v", err, u)
+			}
+
+			cs, err := st.AddCoachSession(ctx, "Toronto", "2027-01-10")
+			if err != nil || cs.HeldOn != "2027-01-10" {
+				t.Fatalf("session: %v %+v", err, cs)
+			}
+			a, err := st.AddTrainee(ctx, Trainee{FirstName: "Pat", LastName: "Doe"})
+			if err != nil || a.UID != "" || a.ConsentAt != nil {
+				t.Fatalf("trainee: %v %+v", err, a)
+			}
+			yes := true
+			if a, err = st.UpdateTrainee(ctx, a.ID, TraineeUpdate{Consent: &yes}); err != nil || a.ConsentAt == nil {
+				t.Fatalf("consent: %v %+v", err, a)
+			}
+			sid := cs.ID
+			r, err := st.AddRecording(ctx, Recording{TraineeID: a.ID, SessionID: &sid, Kind: "video", Object: "coach/x.mp4",
+				ContentType: "video/mp4", UploadedBy: "coach", Status: RecUploading, DurationSeconds: 61})
+			if err != nil || r.ID == 0 || r.SessionID == nil {
+				t.Fatalf("recording: %v %+v", err, r)
+			}
+			if _, err := st.AddRecording(ctx, Recording{TraineeID: 999999999, Kind: "video", Object: "y", ContentType: "video/mp4", UploadedBy: "coach", Status: RecUploading}); err != ErrNotFound {
+				t.Fatalf("recording for unknown trainee: %v", err)
+			}
+			st1, note, zero := RecReview, "Nice", int64(0)
+			fb := json.RawMessage(`{"wentWell":["a"],"workOn":[],"nextStep":"b"}`)
+			r, err = st.UpdateRecording(ctx, r.ID, RecordingUpdate{Status: &st1, Feedback: fb, AI: json.RawMessage(`{"overall":7}`), CoachNote: &note, SessionID: &zero, Shared: &yes})
+			if err != nil || r.Status != RecReview || r.SessionID != nil || r.SharedAt == nil || r.CoachNote != "Nice" || len(r.Feedback) == 0 || len(r.AI) == 0 {
+				t.Fatalf("update recording: %v %+v", err, r)
+			}
+
+			// Invites work once, until they expire.
+			if err := st.AddInvite(ctx, uid+"-code", a.ID, time.Now().Add(time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if id, err := st.UseInvite(ctx, uid+"-code", time.Now()); err != nil || id != a.ID {
+				t.Fatalf("use invite: %v %d", err, id)
+			}
+			if _, err := st.UseInvite(ctx, uid+"-code", time.Now()); err != ErrUsed {
+				t.Fatalf("reuse invite: %v", err)
+			}
+			_ = st.AddInvite(ctx, uid+"-old", a.ID, time.Now().Add(-time.Second))
+			if _, err := st.UseInvite(ctx, uid+"-old", time.Now()); err != ErrExpired {
+				t.Fatalf("expired invite: %v", err)
+			}
+			if _, err := st.UseInvite(ctx, uid+"-none", time.Now()); err != ErrNotFound {
+				t.Fatalf("unknown invite: %v", err)
+			}
+
+			// Linking, and merging a second profile into the first.
+			if a, err = st.LinkTrainee(ctx, a.ID, uid); err != nil || a.UID != uid || a.LinkedAt == nil {
+				t.Fatalf("link: %v %+v", err, a)
+			}
+			if got, err := st.GetTraineeByUID(ctx, uid); err != nil || got.ID != a.ID {
+				t.Fatalf("by uid: %v %+v", err, got)
+			}
+			b, _ := st.AddTrainee(ctx, Trainee{FirstName: "Patty"})
+			rb, _ := st.AddRecording(ctx, Recording{TraineeID: b.ID, Kind: "audio", Object: "z", ContentType: "audio/webm", UploadedBy: "coach", Status: RecReview})
+			merged, err := st.LinkTrainee(ctx, b.ID, uid)
+			if err != nil || merged.ID != a.ID {
+				t.Fatalf("merge: %v %+v", err, merged)
+			}
+			if got, _ := st.GetRecording(ctx, rb.ID); got.TraineeID != a.ID {
+				t.Fatalf("merged recording on %d", got.TraineeID)
+			}
+			if _, err := st.GetTrainee(ctx, b.ID); err != ErrNotFound {
+				t.Fatalf("merged profile: %v", err)
+			}
+			if recs, _ := st.ListRecordings(ctx, a.ID); len(recs) != 2 {
+				t.Fatalf("recordings: %d", len(recs))
+			}
+
+			// Upload windows.
+			w, err := st.OpenUploadWindow(ctx, a.ID, time.Now().Add(time.Hour), 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, want := range []bool{true, true, false} {
+				if ok, err := st.TakeUploadSlot(ctx, w.ID, time.Now()); err != nil || ok != want {
+					t.Fatalf("slot %d: %v %v", i, err, ok)
+				}
+			}
+			w2, _ := st.OpenUploadWindow(ctx, a.ID, time.Now().Add(time.Hour), 3)
+			if cur, err := st.CurrentUploadWindow(ctx, a.ID); err != nil || cur.ID != w2.ID || cur.Used != 0 {
+				t.Fatalf("current window: %v %+v", err, cur)
+			}
+			if w2, err = st.SetUploadWindowClose(ctx, w2.ID, time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := st.TakeUploadSlot(ctx, w2.ID, time.Now()); ok {
+				t.Fatal("closed window gave a slot")
+			}
+
+			// Requests.
+			_ = st.AddCoachRequest(ctx, uid)
+			_ = st.AddCoachRequest(ctx, uid)
+			reqs, _ := st.ListCoachRequests(ctx)
+			n := 0
+			for _, q := range reqs {
+				if q.UID == uid {
+					n++
+					if q.Name != "Pat Doe" {
+						t.Fatalf("request name %q", q.Name)
+					}
+				}
+			}
+			if n != 1 {
+				t.Fatalf("requests for user: %d", n)
+			}
+			_ = st.DeleteCoachRequest(ctx, uid)
+
+			if err := st.DeleteTrainee(ctx, a.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.GetRecording(ctx, r.ID); err != ErrNotFound {
+				t.Fatalf("recording after trainee delete: %v", err)
+			}
+		})
+	}
+}

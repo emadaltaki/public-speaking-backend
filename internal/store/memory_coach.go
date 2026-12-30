@@ -1,0 +1,418 @@
+package store
+
+import (
+	"context"
+	"sort"
+	"strings"
+	"time"
+)
+
+type memInvite struct {
+	traineeID int64
+	expiresAt time.Time
+	usedAt    *time.Time
+}
+
+func (m *Memory) AddCoachSession(_ context.Context, title, heldOn string) (CoachSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := CoachSession{ID: m.id(), Title: title, HeldOn: heldOn, CreatedAt: time.Now().UTC()}
+	m.coachSessions = append(m.coachSessions, s)
+	return s, nil
+}
+
+func (m *Memory) ListCoachSessions(context.Context) ([]CoachSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := append([]CoachSession{}, m.coachSessions...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].HeldOn != out[j].HeldOn {
+			return out[i].HeldOn > out[j].HeldOn
+		}
+		return out[i].ID > out[j].ID
+	})
+	return out, nil
+}
+
+func (m *Memory) AddTrainee(_ context.Context, t Trainee) (Trainee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.UID != "" {
+		for _, x := range m.trainees {
+			if x.UID == t.UID {
+				return Trainee{}, ErrConflict
+			}
+		}
+		now := time.Now().UTC()
+		t.LinkedAt = &now
+	}
+	t.ID = m.id()
+	t.CreatedAt = time.Now().UTC()
+	m.trainees = append(m.trainees, t)
+	return t, nil
+}
+
+func (m *Memory) ListTrainees(context.Context) ([]Trainee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := append([]Trainee{}, m.trainees...)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := strings.ToLower(out[i].FirstName+" "+out[i].LastName), strings.ToLower(out[j].FirstName+" "+out[j].LastName)
+		if a != b {
+			return a < b
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (m *Memory) traineeIndex(id int64) int {
+	for i, t := range m.trainees {
+		if t.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Memory) GetTrainee(_ context.Context, id int64) (Trainee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if i := m.traineeIndex(id); i >= 0 {
+		return m.trainees[i], nil
+	}
+	return Trainee{}, ErrNotFound
+}
+
+func (m *Memory) GetTraineeByUID(_ context.Context, uid string) (Trainee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, t := range m.trainees {
+		if uid != "" && t.UID == uid {
+			return t, nil
+		}
+	}
+	return Trainee{}, ErrNotFound
+}
+
+func (m *Memory) UpdateTrainee(_ context.Context, id int64, upd TraineeUpdate) (Trainee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.traineeIndex(id)
+	if i < 0 {
+		return Trainee{}, ErrNotFound
+	}
+	t := &m.trainees[i]
+	if upd.FirstName != nil {
+		t.FirstName = *upd.FirstName
+	}
+	if upd.LastName != nil {
+		t.LastName = *upd.LastName
+	}
+	if upd.Consent != nil {
+		if !*upd.Consent {
+			t.ConsentAt = nil
+		} else if t.ConsentAt == nil {
+			now := time.Now().UTC()
+			t.ConsentAt = &now
+		}
+	}
+	return *t, nil
+}
+
+func (m *Memory) DeleteTrainee(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.traineeIndex(id)
+	if i < 0 {
+		return ErrNotFound
+	}
+	m.trainees = append(m.trainees[:i], m.trainees[i+1:]...)
+	m.dropTraineeData(id)
+	return nil
+}
+
+// dropTraineeData removes what belongs to a deleted trainee. Callers hold mu.
+func (m *Memory) dropTraineeData(id int64) {
+	recs := m.recordings[:0]
+	for _, r := range m.recordings {
+		if r.TraineeID != id {
+			recs = append(recs, r)
+		}
+	}
+	m.recordings = recs
+	wins := m.windows[:0]
+	for _, w := range m.windows {
+		if w.TraineeID != id {
+			wins = append(wins, w)
+		}
+	}
+	m.windows = wins
+	for k, inv := range m.invites {
+		if inv.traineeID == id {
+			delete(m.invites, k)
+		}
+	}
+}
+
+func (m *Memory) LinkTrainee(_ context.Context, id int64, uid string) (Trainee, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.traineeIndex(id)
+	if i < 0 {
+		return Trainee{}, ErrNotFound
+	}
+	t := m.trainees[i]
+	if t.UID == uid {
+		return t, nil
+	}
+	if t.UID != "" {
+		return Trainee{}, ErrConflict
+	}
+	for j, other := range m.trainees {
+		if other.UID == uid {
+			// The account already has a profile: move this one's recordings
+			// there and drop this one.
+			for k := range m.recordings {
+				if m.recordings[k].TraineeID == id {
+					m.recordings[k].TraineeID = other.ID
+				}
+			}
+			if other.ConsentAt == nil && t.ConsentAt != nil {
+				m.trainees[j].ConsentAt = t.ConsentAt
+			}
+			m.trainees = append(m.trainees[:i], m.trainees[i+1:]...)
+			m.dropTraineeData(id)
+			return m.trainees[m.traineeIndex(other.ID)], nil
+		}
+	}
+	now := time.Now().UTC()
+	m.trainees[i].UID = uid
+	m.trainees[i].LinkedAt = &now
+	return m.trainees[i], nil
+}
+
+func (m *Memory) UnlinkTrainee(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.traineeIndex(id)
+	if i < 0 {
+		return ErrNotFound
+	}
+	m.trainees[i].UID = ""
+	m.trainees[i].LinkedAt = nil
+	return nil
+}
+
+func (m *Memory) FindUserByEmail(_ context.Context, email string) (User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	email = strings.TrimSpace(email)
+	for _, u := range m.users {
+		if email != "" && strings.EqualFold(u.Email, email) {
+			return u, nil
+		}
+	}
+	return User{}, ErrNotFound
+}
+
+func (m *Memory) AddRecording(_ context.Context, r Recording) (Recording, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.traineeIndex(r.TraineeID) < 0 {
+		return Recording{}, ErrNotFound
+	}
+	now := time.Now().UTC()
+	r.ID, r.CreatedAt, r.UpdatedAt = m.id(), now, now
+	m.recordings = append(m.recordings, r)
+	return r, nil
+}
+
+func (m *Memory) recordingIndex(id int64) int {
+	for i, r := range m.recordings {
+		if r.ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *Memory) GetRecording(_ context.Context, id int64) (Recording, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if i := m.recordingIndex(id); i >= 0 {
+		return m.recordings[i], nil
+	}
+	return Recording{}, ErrNotFound
+}
+
+func (m *Memory) ListRecordings(_ context.Context, traineeID int64) ([]Recording, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Recording{}
+	for i := len(m.recordings) - 1; i >= 0; i-- {
+		if traineeID == 0 || m.recordings[i].TraineeID == traineeID {
+			out = append(out, m.recordings[i])
+		}
+	}
+	return out, nil
+}
+
+func (m *Memory) UpdateRecording(_ context.Context, id int64, upd RecordingUpdate) (Recording, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.recordingIndex(id)
+	if i < 0 {
+		return Recording{}, ErrNotFound
+	}
+	r := &m.recordings[i]
+	if upd.Status != nil {
+		r.Status = *upd.Status
+	}
+	if upd.Error != nil {
+		r.Error = *upd.Error
+	}
+	if upd.DurationSeconds != nil {
+		r.DurationSeconds = *upd.DurationSeconds
+	}
+	if upd.AI != nil {
+		r.AI = upd.AI
+	}
+	if upd.Feedback != nil {
+		r.Feedback = upd.Feedback
+	}
+	if upd.CoachNote != nil {
+		r.CoachNote = *upd.CoachNote
+	}
+	if upd.SessionID != nil {
+		if *upd.SessionID == 0 {
+			r.SessionID = nil
+		} else {
+			v := *upd.SessionID
+			r.SessionID = &v
+		}
+	}
+	if upd.Shared != nil {
+		if *upd.Shared {
+			now := time.Now().UTC()
+			r.SharedAt = &now
+		} else {
+			r.SharedAt = nil
+		}
+	}
+	r.UpdatedAt = time.Now().UTC()
+	return *r, nil
+}
+
+func (m *Memory) DeleteRecording(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.recordingIndex(id)
+	if i < 0 {
+		return ErrNotFound
+	}
+	m.recordings = append(m.recordings[:i], m.recordings[i+1:]...)
+	return nil
+}
+
+func (m *Memory) AddInvite(_ context.Context, codeHash string, traineeID int64, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.invites[codeHash] = memInvite{traineeID: traineeID, expiresAt: expiresAt}
+	return nil
+}
+
+func (m *Memory) UseInvite(_ context.Context, codeHash string, now time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	inv, ok := m.invites[codeHash]
+	switch {
+	case !ok:
+		return 0, ErrNotFound
+	case inv.usedAt != nil:
+		return 0, ErrUsed
+	case !now.Before(inv.expiresAt):
+		return 0, ErrExpired
+	}
+	inv.usedAt = &now
+	m.invites[codeHash] = inv
+	return inv.traineeID, nil
+}
+
+func (m *Memory) OpenUploadWindow(_ context.Context, traineeID int64, closesAt time.Time, maxUploads int) (UploadWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.traineeIndex(traineeID) < 0 {
+		return UploadWindow{}, ErrNotFound
+	}
+	w := UploadWindow{ID: m.id(), TraineeID: traineeID, OpensAt: time.Now().UTC(), ClosesAt: closesAt, MaxUploads: maxUploads}
+	m.windows = append(m.windows, w)
+	return w, nil
+}
+
+func (m *Memory) CurrentUploadWindow(_ context.Context, traineeID int64) (UploadWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.windows) - 1; i >= 0; i-- {
+		if m.windows[i].TraineeID == traineeID {
+			return m.windows[i], nil
+		}
+	}
+	return UploadWindow{}, ErrNotFound
+}
+
+func (m *Memory) SetUploadWindowClose(_ context.Context, id int64, closesAt time.Time) (UploadWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.windows {
+		if m.windows[i].ID == id {
+			m.windows[i].ClosesAt = closesAt
+			return m.windows[i], nil
+		}
+	}
+	return UploadWindow{}, ErrNotFound
+}
+
+func (m *Memory) TakeUploadSlot(_ context.Context, id int64, now time.Time) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.windows {
+		w := &m.windows[i]
+		if w.ID == id {
+			if !now.Before(w.ClosesAt) || w.Used >= w.MaxUploads {
+				return false, nil
+			}
+			w.Used++
+			return true, nil
+		}
+	}
+	return false, ErrNotFound
+}
+
+func (m *Memory) AddCoachRequest(_ context.Context, uid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.requests[uid]; !ok {
+		m.requests[uid] = time.Now().UTC()
+	}
+	return nil
+}
+
+func (m *Memory) ListCoachRequests(context.Context) ([]CoachRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []CoachRequest{}
+	for uid, at := range m.requests {
+		u := m.users[uid]
+		out = append(out, CoachRequest{UID: uid, Email: u.Email, Name: u.DisplayName, CreatedAt: at})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	return out, nil
+}
+
+func (m *Memory) DeleteCoachRequest(_ context.Context, uid string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.requests, uid)
+	return nil
+}

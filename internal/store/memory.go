@@ -22,10 +22,18 @@ type Memory struct {
 	guests   []memGuest
 	bookings []Booking
 	nextID   int64
+
+	coachSessions []CoachSession
+	trainees      []Trainee
+	recordings    []Recording
+	invites       map[string]memInvite
+	windows       []UploadWindow
+	requests      map[string]time.Time
 }
 
 func NewMemory() *Memory {
-	return &Memory{users: map[string]User{}, codes: map[string]EmailCode{}, sends: map[string][]time.Time{}, streak: map[string]bool{}}
+	return &Memory{users: map[string]User{}, codes: map[string]EmailCode{}, sends: map[string][]time.Time{}, streak: map[string]bool{},
+		invites: map[string]memInvite{}, requests: map[string]time.Time{}}
 }
 
 func (m *Memory) id() int64 { m.nextID++; return m.nextID }

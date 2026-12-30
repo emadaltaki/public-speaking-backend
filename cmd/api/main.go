@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/emadaltaki/public-speaking-backend/internal/api"
 	"github.com/emadaltaki/public-speaking-backend/internal/auth"
 	"github.com/emadaltaki/public-speaking-backend/internal/mail"
+	"github.com/emadaltaki/public-speaking-backend/internal/media"
 	"github.com/emadaltaki/public-speaking-backend/internal/speech"
 	"github.com/emadaltaki/public-speaking-backend/internal/store"
 )
@@ -113,6 +115,26 @@ func run(log *slog.Logger) error {
 		log.Warn("DEEPGRAM_API_KEY (or ELEVENLABS_API_KEY) or ANTHROPIC_API_KEY not set: the speaking coach is off")
 	}
 
+	// Training with a coach keeps videos and voice recordings in a private
+	// Google Cloud Storage bucket. The key may be pasted as JSON or base64.
+	var mediaStore media.Storage
+	if bucket, key := getenv("COACH_BUCKET"), unquote(getenv("COACH_STORAGE_KEY")); bucket != "" && key != "" {
+		raw := []byte(key)
+		if !strings.HasPrefix(strings.TrimSpace(key), "{") {
+			if dec, err := base64.StdEncoding.DecodeString(key); err == nil {
+				raw = dec
+			}
+		}
+		if g, err := media.NewGCS(bucket, raw); err != nil {
+			log.Error("COACH_STORAGE_KEY can't be read: coach recordings are off", "err", err)
+		} else {
+			mediaStore = g
+			log.Info("coach recordings are stored in Google Cloud Storage", "bucket", bucket)
+		}
+	} else {
+		log.Warn("COACH_BUCKET or COACH_STORAGE_KEY not set: coach recordings are off")
+	}
+
 	srv := api.NewServer(api.Config{
 		AllowedOrigins:  list(env("ALLOWED_ORIGINS", "https://speakunshaken.com,https://www.speakunshaken.com,https://public-speaking-lemon.vercel.app,https://speakup-ca500.web.app,https://speakup-ca500.firebaseapp.com,https://speakup-dev.web.app,https://speakup-dev.firebaseapp.com,https://dev.speakunshaken.com,https://speakup-dev-fbb4b.web.app,https://speakup-dev-fbb4b.firebaseapp.com")),
 		AllowLocalhost:  env("ALLOW_LOCALHOST", "true") == "true",
@@ -128,6 +150,7 @@ func run(log *slog.Logger) error {
 		Transcriber:     transcriber,
 		Coach:           coach,
 		Judge:           judge,
+		Media:           mediaStore,
 	}, st, auth.NewFirebaseVerifier(projectID), log)
 
 	httpServer := &http.Server{

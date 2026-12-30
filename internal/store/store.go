@@ -140,6 +140,8 @@ type Store interface {
 	// DeleteGuestAnalysis gives a guest their try back when it failed.
 	DeleteGuestAnalysis(ctx context.Context, id int64) error
 
+	CoachStore
+
 	Ping(ctx context.Context) error
 	Close()
 }

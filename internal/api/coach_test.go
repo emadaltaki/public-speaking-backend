@@ -1,0 +1,272 @@
+package api
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/emadaltaki/public-speaking-backend/internal/speech"
+	"github.com/emadaltaki/public-speaking-backend/internal/store"
+)
+
+type fakeMedia struct {
+	mu      sync.Mutex
+	deleted []string
+}
+
+func (f *fakeMedia) UploadURL(object, ctype string, _ time.Duration) (string, error) {
+	return "https://storage.example/" + object + "?put&ct=" + url.QueryEscape(ctype), nil
+}
+func (f *fakeMedia) ReadURL(object string, _ time.Duration) (string, error) {
+	return "https://storage.example/" + object + "?get", nil
+}
+func (f *fakeMedia) Delete(_ context.Context, object string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, object)
+	return nil
+}
+
+type fakeURLSTT struct {
+	fakeSTT
+	gotURL string
+}
+
+func (f *fakeURLSTT) TranscribeURL(_ context.Context, u, lang string) ([]speech.Word, error) {
+	f.gotURL, f.got.lang = u, lang
+	return f.words, f.err
+}
+
+func newCoachServer(t *testing.T) (http.Handler, *store.Memory, *fakeMedia, *fakeURLSTT) {
+	t.Helper()
+	st := store.NewMemory()
+	m := &fakeMedia{}
+	stt := &fakeURLSTT{fakeSTT: fakeSTT{words: spokenWords(40)}}
+	v := fakeVerifier{
+		"coach": {UID: "coach", Email: "s.emadaltaki@gmail.com", EmailVerified: true},
+		"alice": {UID: "alice", Email: "alice@example.com", Name: "Alice Smith", EmailVerified: true},
+		"bob":   {UID: "bob", Email: "bob@example.com", EmailVerified: true},
+	}
+	srv := NewServer(Config{
+		AdminEmails: []string{"s.emadaltaki@gmail.com"}, SiteURL: "https://speakunshaken.com",
+		Media: m, Transcriber: stt, Coach: &fakeCoach{},
+	}, st, v, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return srv.Handler(), st, m, stt
+}
+
+func num(v any) float64 { f, _ := v.(float64); return f }
+
+func TestCoachFlow(t *testing.T) {
+	h, _, media, stt := newCoachServer(t)
+
+	// Only the admin reaches the coach routes.
+	if rec, _ := do(t, h, "GET", "/v1/admin/coach", "alice", nil); rec.Code != 403 {
+		t.Fatalf("non-admin overview: %d", rec.Code)
+	}
+	_, me := do(t, h, "GET", "/v1/me", "coach", nil)
+	if me["isAdmin"] != true {
+		t.Fatalf("coach should be admin: %v", me)
+	}
+
+	rec, sess := do(t, h, "POST", "/v1/admin/coach/sessions", "coach", map[string]any{"title": "Toronto", "heldOn": "2027-01-10"})
+	if rec.Code != 201 {
+		t.Fatalf("add session: %d %v", rec.Code, sess)
+	}
+	rec, tr := do(t, h, "POST", "/v1/admin/coach/trainees", "coach", map[string]any{"firstName": "Sam", "lastName": "Lee"})
+	if rec.Code != 201 || tr["linked"] != false {
+		t.Fatalf("add trainee: %d %v", rec.Code, tr)
+	}
+	tid := int64(num(tr["id"]))
+	path := "/v1/admin/coach/trainees/" + itoa(tid)
+
+	// No recording before consent.
+	newRec := map[string]any{"traineeId": tid, "sessionId": num(sess["id"]), "kind": "audio", "contentType": "audio/webm;codecs=opus", "size": 300000, "durationSeconds": 50}
+	if rec, body := do(t, h, "POST", "/v1/admin/coach/recordings", "coach", newRec); rec.Code != 409 || body["code"] != "consent" {
+		t.Fatalf("no consent: %d %v", rec.Code, body)
+	}
+	do(t, h, "PATCH", path, "coach", map[string]any{"consent": true})
+	rec, created := do(t, h, "POST", "/v1/admin/coach/recordings", "coach", newRec)
+	if rec.Code != 201 {
+		t.Fatalf("new recording: %d %v", rec.Code, created)
+	}
+	upload := created["upload"].(map[string]any)
+	if !strings.Contains(upload["url"].(string), "?put") || upload["headers"].(map[string]any)["Content-Type"] != "audio/webm" {
+		t.Fatalf("upload link: %v", upload)
+	}
+	rid := itoa(int64(num(created["recording"].(map[string]any)["id"])))
+
+	rec, analysed := do(t, h, "POST", "/v1/admin/coach/recordings/"+rid+"/uploaded", "coach", map[string]any{"durationSeconds": 50})
+	if rec.Code != 200 || analysed["status"] != "review" || !strings.HasSuffix(stt.gotURL, "?get") || stt.got.lang != "en" {
+		t.Fatalf("analyse: %d %v (stt %q)", rec.Code, analysed, stt.gotURL)
+	}
+	draft := analysed["feedback"].(map[string]any)
+	if draft["nextStep"] != "Slow down." || len(draft["workOn"].([]any)) != 1 {
+		t.Fatalf("draft: %v", draft)
+	}
+
+	// An invite joins the profile to Alice's account; the link works once.
+	rec, inv := do(t, h, "POST", path+"/invite", "coach", nil)
+	if rec.Code != 200 || !strings.HasPrefix(inv["url"].(string), "https://speakunshaken.com/training?invite=") {
+		t.Fatalf("invite: %d %v", rec.Code, inv)
+	}
+	code := strings.SplitN(inv["url"].(string), "invite=", 2)[1]
+	_, mine := do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	if mine["linked"] != false {
+		t.Fatalf("alice before claim: %v", mine)
+	}
+	if rec, body := do(t, h, "POST", "/v1/coach/claim", "alice", map[string]any{"code": code}); rec.Code != 200 {
+		t.Fatalf("claim: %d %v", rec.Code, body)
+	}
+	if rec, body := do(t, h, "POST", "/v1/coach/claim", "bob", map[string]any{"code": code}); rec.Code != 410 || body["code"] != "used" {
+		t.Fatalf("second claim: %d %v", rec.Code, body)
+	}
+	if rec, _ := do(t, h, "POST", "/v1/coach/claim", "alice", map[string]any{"code": code}); rec.Code != 200 {
+		t.Fatalf("alice opening her link again: %d", rec.Code)
+	}
+
+	// Until the coach shares it, Alice sees the recording without feedback.
+	_, mine = do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	recs := mine["recordings"].([]any)
+	if mine["linked"] != true || len(recs) != 1 || recs[0].(map[string]any)["status"] != "waiting" || recs[0].(map[string]any)["feedback"] != nil {
+		t.Fatalf("alice waiting: %v", mine)
+	}
+	if rec, body := do(t, h, "GET", "/v1/coach/recordings/"+rid, "bob", nil); rec.Code != 404 {
+		t.Fatalf("bob reading alice's recording: %d %v", rec.Code, body)
+	}
+
+	// The coach edits, adds a note and shares.
+	rec, shared := do(t, h, "PATCH", "/v1/admin/coach/recordings/"+rid, "coach", map[string]any{
+		"feedback":  map[string]any{"wentWell": []string{"Clear opening", " "}, "workOn": []string{"Fewer ums"}, "nextStep": "Pause."},
+		"coachNote": "Great first talk!", "shared": true,
+	})
+	if rec.Code != 200 || shared["status"] != "shared" {
+		t.Fatalf("share: %d %v", rec.Code, shared)
+	}
+	_, one := do(t, h, "GET", "/v1/coach/recordings/"+rid, "alice", nil)
+	fb := one["feedback"].(map[string]any)
+	if one["status"] != "shared" || one["coachNote"] != "Great first talk!" || len(fb["wentWell"].([]any)) != 1 || one["playUrl"] == "" || one["sessionTitle"] != "Toronto" {
+		t.Fatalf("alice shared view: %v", one)
+	}
+	_, mine = do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	if len(mine["progress"].([]any)) != 1 {
+		t.Fatalf("progress: %v", mine["progress"])
+	}
+
+	// Recording from her own phone needs a window from the coach.
+	self := map[string]any{"kind": "video", "contentType": "video/mp4", "size": 20 << 20, "durationSeconds": 60}
+	if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", self); rec.Code != 403 || body["code"] != "closed" {
+		t.Fatalf("no window: %d %v", rec.Code, body)
+	}
+	do(t, h, "POST", "/v1/coach/request", "alice", nil)
+	_, ov := do(t, h, "GET", "/v1/admin/coach", "coach", nil)
+	if reqs := ov["requests"].([]any); len(reqs) != 1 || reqs[0].(map[string]any)["email"] != "alice@example.com" {
+		t.Fatalf("requests: %v", ov["requests"])
+	}
+	rec, win := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "ALICE@example.com"})
+	if rec.Code != 200 || win["window"].(map[string]any)["open"] != true {
+		t.Fatalf("open window: %d %v", rec.Code, win)
+	}
+	_, ov = do(t, h, "GET", "/v1/admin/coach", "coach", nil)
+	if len(ov["requests"].([]any)) != 0 || len(ov["trainees"].([]any)) != 1 {
+		t.Fatalf("after window: %v", ov)
+	}
+	for i := 0; i < 3; i++ {
+		if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", self); rec.Code != 201 {
+			t.Fatalf("self upload %d: %d %v", i, rec.Code, body)
+		}
+	}
+	if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", self); rec.Code != 403 || body["code"] != "full" {
+		t.Fatalf("fourth upload: %d %v", rec.Code, body)
+	}
+	do(t, h, "POST", path+"/window", "coach", map[string]any{"action": "close"})
+	_, mine = do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	if mine["window"].(map[string]any)["open"] != false {
+		t.Fatalf("closed window: %v", mine["window"])
+	}
+
+	// Deleting the attendee removes the files too.
+	if rec, _ := do(t, h, "DELETE", path, "coach", nil); rec.Code != 200 {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	if len(media.deleted) != 4 {
+		t.Fatalf("deleted files: %v", media.deleted)
+	}
+	_, mine = do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	if mine["linked"] != false {
+		t.Fatalf("after delete: %v", mine)
+	}
+}
+
+func TestCoachWindowByEmailCreatesProfile(t *testing.T) {
+	h, _, _, _ := newCoachServer(t)
+	if rec, body := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "nobody@example.com"}); rec.Code != 404 || body["code"] != "no_account" {
+		t.Fatalf("unknown email: %d %v", rec.Code, body)
+	}
+	do(t, h, "GET", "/v1/me", "alice", nil) // Alice has signed in once
+	rec, win := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "alice@example.com"})
+	if rec.Code != 200 {
+		t.Fatalf("window: %d %v", rec.Code, win)
+	}
+	tr := win["trainee"].(map[string]any)
+	if tr["firstName"] != "Alice" || tr["lastName"] != "Smith" || tr["linked"] != true {
+		t.Fatalf("trainee: %v", tr)
+	}
+	_, me := do(t, h, "GET", "/v1/me", "alice", nil)
+	if me["coachLinked"] != true {
+		t.Fatalf("me: %v", me)
+	}
+}
+
+func TestCoachInviteMergesIntoExistingProfile(t *testing.T) {
+	h, st, _, _ := newCoachServer(t)
+	ctx := context.Background()
+	do(t, h, "GET", "/v1/me", "alice", nil)
+	now := time.Now()
+	linked, _ := st.AddTrainee(ctx, store.Trainee{FirstName: "Alice", UID: "alice"})
+	other, _ := st.AddTrainee(ctx, store.Trainee{FirstName: "Alicia", ConsentAt: &now})
+	r, _ := st.AddRecording(ctx, store.Recording{TraineeID: other.ID, Kind: "audio", Object: "x", ContentType: "audio/webm", UploadedBy: "coach", Status: store.RecReview})
+	_, inv := do(t, h, "POST", "/v1/admin/coach/trainees/"+itoa(other.ID)+"/invite", "coach", nil)
+	code := strings.SplitN(inv["url"].(string), "invite=", 2)[1]
+	if rec, body := do(t, h, "POST", "/v1/coach/claim", "alice", map[string]any{"code": code}); rec.Code != 200 {
+		t.Fatalf("claim: %d %v", rec.Code, body)
+	}
+	got, _ := st.GetRecording(ctx, r.ID)
+	if got.TraineeID != linked.ID {
+		t.Fatalf("recording should move to alice's profile, is on %d", got.TraineeID)
+	}
+	if _, err := st.GetTrainee(ctx, other.ID); err != store.ErrNotFound {
+		t.Fatalf("merged profile should be gone: %v", err)
+	}
+}
+
+func TestCoachExpiredInvite(t *testing.T) {
+	h, st, _, _ := newCoachServer(t)
+	ctx := context.Background()
+	tr, _ := st.AddTrainee(ctx, store.Trainee{FirstName: "Sam"})
+	_ = st.AddInvite(ctx, hashInvite("old"), tr.ID, time.Now().Add(-time.Minute))
+	if rec, body := do(t, h, "POST", "/v1/coach/claim", "alice", map[string]any{"code": "old"}); rec.Code != 410 || body["code"] != "expired" {
+		t.Fatalf("expired: %d %v", rec.Code, body)
+	}
+}
+
+func TestCoachNeedsVerifiedAdmin(t *testing.T) {
+	st := store.NewMemory()
+	v := fakeVerifier{"fake": {UID: "fake", Email: "s.emadaltaki@gmail.com"}} // email not verified
+	h := NewServer(Config{AdminEmails: []string{"s.emadaltaki@gmail.com"}}, st, v, slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
+	if rec, _ := do(t, h, "GET", "/v1/admin/coach", "fake", nil); rec.Code != 403 {
+		t.Fatalf("unverified admin email: %d", rec.Code)
+	}
+	_, me := do(t, h, "GET", "/v1/me", "fake", nil)
+	if me["isAdmin"] != false {
+		t.Fatalf("isAdmin: %v", me)
+	}
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }
