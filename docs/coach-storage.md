@@ -5,8 +5,11 @@ Storage bucket. Phones upload straight to it and play from it through
 short-lived signed links the API makes, so files never pass through Vercel
 (which refuses request bodies over 4.5 MB) and nothing in the bucket is public.
 
-Files move to Archive storage 365 days after upload. They still play from there,
-at a small charge each time one is opened, and storing them costs about a tenth.
+Live files move to Archive storage 365 days after upload. They still play from
+there, at a small charge each time one is opened, and storing them costs about a
+tenth. A deleted live file can be restored for 30 days. Files in the dev bucket
+delete themselves after 3 days (the dev site then shows the talk without its
+video), so testing never builds up storage.
 
 ## One-time setup (about 5 minutes)
 
@@ -33,14 +36,20 @@ cat > cors.json <<'JSON'
   "responseHeader": ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"],
   "maxAgeSeconds": 3600}]
 JSON
-# After 12 months, files move to Archive storage instead of being deleted.
-cat > lifecycle.json <<'JSON'
+# Live: after 12 months, files move to Archive storage instead of being
+# deleted, and a deleted file can be brought back for 30 days.
+cat > lifecycle-live.json <<'JSON'
 {"rule": [{"action": {"type": "SetStorageClass", "storageClass": "ARCHIVE"},
            "condition": {"age": 365, "matchesStorageClass": ["STANDARD"]}}]}
 JSON
-for B in speakunshaken-coach speakunshaken-coach-dev; do
-  gcloud storage buckets update gs://$B --cors-file=cors.json --lifecycle-file=lifecycle.json
-done
+gcloud storage buckets update gs://speakunshaken-coach --cors-file=cors.json \
+  --lifecycle-file=lifecycle-live.json --soft-delete-duration=30d
+# Dev: test files delete themselves after 3 days, so testing costs nothing.
+cat > lifecycle-dev.json <<'JSON'
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 3}}]}
+JSON
+gcloud storage buckets update gs://speakunshaken-coach-dev --cors-file=cors.json \
+  --lifecycle-file=lifecycle-dev.json --clear-soft-delete
 
 # A service account that can only touch these two buckets, and its key.
 gcloud iam service-accounts create coach-storage --display-name="Coach recordings"
