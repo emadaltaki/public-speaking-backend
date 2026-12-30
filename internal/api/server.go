@@ -12,6 +12,7 @@ import (
 
 	"github.com/emadaltaki/public-speaking-backend/internal/auth"
 	"github.com/emadaltaki/public-speaking-backend/internal/mail"
+	"github.com/emadaltaki/public-speaking-backend/internal/media"
 	"github.com/emadaltaki/public-speaking-backend/internal/speech"
 	"github.com/emadaltaki/public-speaking-backend/internal/store"
 )
@@ -48,6 +49,9 @@ type Config struct {
 	// ElevenLabs and Anthropic keys are set.
 	Transcriber speech.Transcriber
 	Coach       speech.Coach
+	// Media stores Training with a coach recordings; nil until the bucket
+	// and its service account key are set.
+	Media media.Storage
 }
 
 type Server struct {
@@ -102,6 +106,30 @@ func (s *Server) Handler() http.Handler {
 
 	mux.Handle("GET /v1/admin/bookings", s.requireAdmin(s.adminListBookings))
 	mux.Handle("PATCH /v1/admin/bookings/{id}", s.requireAdmin(s.adminSetBookingStatus))
+
+	// Training with a coach.
+	mux.Handle("GET /v1/admin/coach", s.requireAdmin(s.adminCoachOverview))
+	mux.Handle("POST /v1/admin/coach/sessions", s.requireAdmin(s.adminAddCoachSession))
+	mux.Handle("POST /v1/admin/coach/trainees", s.requireAdmin(s.adminAddTrainee))
+	mux.Handle("PATCH /v1/admin/coach/trainees/{id}", s.requireAdmin(s.adminUpdateTrainee))
+	mux.Handle("DELETE /v1/admin/coach/trainees/{id}", s.requireAdmin(s.adminDeleteTrainee))
+	mux.Handle("GET /v1/admin/coach/trainees/{id}/recordings", s.requireAdmin(s.adminListTraineeRecordings))
+	mux.Handle("POST /v1/admin/coach/trainees/{id}/invite", s.requireAdmin(s.adminInvite))
+	mux.Handle("POST /v1/admin/coach/trainees/{id}/unlink", s.requireAdmin(s.adminUnlinkTrainee))
+	mux.Handle("POST /v1/admin/coach/trainees/{id}/window", s.requireAdmin(s.adminWindow))
+	mux.Handle("POST /v1/admin/coach/windows", s.requireAdmin(s.adminOpenWindowByEmail))
+	mux.Handle("POST /v1/admin/coach/recordings", s.requireAdmin(s.adminNewRecording))
+	mux.Handle("GET /v1/admin/coach/recordings/{id}", s.requireAdmin(s.adminGetRecording))
+	mux.Handle("PATCH /v1/admin/coach/recordings/{id}", s.requireAdmin(s.adminUpdateRecording))
+	mux.Handle("DELETE /v1/admin/coach/recordings/{id}", s.requireAdmin(s.adminDeleteRecording))
+	mux.Handle("POST /v1/admin/coach/recordings/{id}/uploaded", s.requireAdmin(s.adminRecordingUploaded))
+	mux.Handle("POST /v1/admin/coach/recordings/{id}/analyze", s.requireAdmin(s.adminRecordingUploaded))
+	mux.Handle("GET /v1/coach/me", s.requireUser(s.coachMe))
+	mux.Handle("POST /v1/coach/claim", s.requireUser(s.coachClaim))
+	mux.Handle("POST /v1/coach/request", s.requireUser(s.coachRequest))
+	mux.Handle("POST /v1/coach/recordings", s.requireUser(s.coachNewRecording))
+	mux.Handle("GET /v1/coach/recordings/{id}", s.requireUser(s.coachGetRecording))
+	mux.Handle("POST /v1/coach/recordings/{id}/uploaded", s.requireUser(s.coachRecordingUploaded))
 
 	return s.recoverer(s.logRequests(s.cors(limitBody(mux, 300<<10))))
 }
@@ -193,6 +221,19 @@ func (s *Server) isAdmin(c *auth.User) bool {
 	return false
 }
 
+// isAdminUser is isAdmin for a stored user (their email verified by us or Firebase).
+func (s *Server) isAdminUser(u *store.User) bool {
+	if u == nil || !u.EmailVerified || u.Email == "" {
+		return false
+	}
+	for _, e := range s.cfg.AdminEmails {
+		if strings.EqualFold(e, u.Email) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
@@ -200,7 +241,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 			h := w.Header()
 			h.Set("Access-Control-Allow-Origin", origin)
 			h.Add("Vary", "Origin")
-			h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Guest-Id")
 			h.Set("Access-Control-Max-Age", "3600")
 		}

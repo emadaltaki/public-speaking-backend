@@ -1,0 +1,1167 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/emadaltaki/public-speaking-backend/internal/speech"
+	"github.com/emadaltaki/public-speaking-backend/internal/store"
+)
+
+// Training with a coach: the coach (an admin) records attendees of in-person
+// sessions, the AI drafts voice feedback, the coach edits and shares it, and
+// attendees see it once their profile is joined to their account.
+
+const (
+	coachMaxSeconds    = 300 // talks are mostly a minute, five at most
+	coachMaxVideoBytes = 600 << 20
+	coachMaxAudioBytes = 100 << 20
+	inviteTTL          = 24 * time.Hour
+	uploadWindowLength = time.Hour
+	uploadWindowMax    = 3
+	playLinkTTL        = 2 * time.Hour
+	uploadLinkTTL      = 2 * time.Hour
+	coachLang          = "en" // coach sessions are in English
+)
+
+var coachContentTypes = map[string]map[string]string{
+	"video": {"video/mp4": "mp4", "video/webm": "webm", "video/quicktime": "mov", "video/x-m4v": "m4v", "video/3gpp": "3gp"},
+	"audio": {"audio/webm": "webm", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/m4a": "m4a", "audio/aac": "aac",
+		"audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav", "audio/ogg": "ogg"},
+}
+
+// coachFeedback is what the coach approves and the attendee reads.
+type coachFeedback struct {
+	WentWell []string `json:"wentWell"`
+	WorkOn   []string `json:"workOn"`
+	NextStep string   `json:"nextStep"`
+}
+
+// coachAI is the AI's full result, kept for the coach and for progress.
+type coachAI struct {
+	speechBody
+	Draft coachFeedback `json:"draft"`
+}
+
+func draftFeedback(fb speech.Feedback) coachFeedback {
+	out := coachFeedback{WentWell: append([]string{}, fb.Strengths...), WorkOn: []string{}, NextStep: fb.NextStep}
+	for _, m := range fb.Moments {
+		if len(out.WorkOn) == 5 {
+			break
+		}
+		line := strings.TrimSpace(m.Issue)
+		if fix := strings.TrimSpace(m.Fix); fix != "" {
+			line = strings.TrimSpace(line + " " + fix)
+		}
+		if m.Quote != "" {
+			line = fmt.Sprintf("At %d:%02d (\"%s\"): %s", int(m.At)/60, int(m.At)%60, m.Quote, line)
+		}
+		out.WorkOn = append(out.WorkOn, line)
+	}
+	return out
+}
+
+func cleanFeedback(fb coachFeedback) coachFeedback {
+	clean := func(in []string) []string {
+		out := []string{}
+		for _, s := range in {
+			if s = strings.TrimSpace(s); s != "" && len(out) < 12 {
+				out = append(out, clip(s, 600))
+			}
+		}
+		return out
+	}
+	return coachFeedback{WentWell: clean(fb.WentWell), WorkOn: clean(fb.WorkOn), NextStep: clip(strings.TrimSpace(fb.NextStep), 600)}
+}
+
+func clip(s string, n int) string {
+	if utf8.RuneCountInString(s) > n {
+		return string([]rune(s)[:n])
+	}
+	return s
+}
+
+func pathID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
+func coachError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg, "code": code})
+}
+
+func randomToken(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func hashInvite(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) coachReady(w http.ResponseWriter) bool {
+	if s.cfg.Media == nil {
+		coachError(w, http.StatusServiceUnavailable, "not_configured", "video storage isn't set up yet")
+		return false
+	}
+	return true
+}
+
+// ------------------------------------------------------------ views
+
+type windowView struct {
+	Open        bool      `json:"open"`
+	ClosesAt    time.Time `json:"closesAt"`
+	UploadsLeft int       `json:"uploadsLeft"`
+}
+
+func viewWindow(w store.UploadWindow, now time.Time) *windowView {
+	return &windowView{Open: now.Before(w.ClosesAt) && w.Used < w.MaxUploads, ClosesAt: w.ClosesAt, UploadsLeft: max(0, w.MaxUploads-w.Used)}
+}
+
+type adminTrainee struct {
+	store.Trainee
+	Linked          bool        `json:"linked"`
+	Email           string      `json:"email"`
+	Recordings      int         `json:"recordings"`
+	ToReview        int         `json:"toReview"`
+	LastRecordingAt *time.Time  `json:"lastRecordingAt"`
+	Window          *windowView `json:"window"`
+}
+
+func (s *Server) adminTraineeView(ctx context.Context, t store.Trainee, recs []store.Recording) adminTrainee {
+	out := adminTrainee{Trainee: t, Linked: t.UID != ""}
+	if t.UID != "" {
+		if u, err := s.store.GetUser(ctx, t.UID); err == nil {
+			out.Email = u.Email
+		}
+		if win, err := s.store.CurrentUploadWindow(ctx, t.ID); err == nil {
+			out.Window = viewWindow(win, time.Now())
+		}
+	}
+	for _, r := range recs {
+		if r.TraineeID != t.ID {
+			continue
+		}
+		out.Recordings++
+		if r.Status == store.RecReview {
+			out.ToReview++
+		}
+		if out.LastRecordingAt == nil || r.CreatedAt.After(*out.LastRecordingAt) {
+			at := r.CreatedAt
+			out.LastRecordingAt = &at
+		}
+	}
+	return out
+}
+
+type adminRecording struct {
+	store.Recording
+	TraineeName string `json:"traineeName"`
+	PlayURL     string `json:"playUrl,omitempty"`
+}
+
+// scoreLine is one recording's numbers for the progress view.
+type scoreLine struct {
+	ID             string        `json:"id"`
+	At             time.Time     `json:"at"`
+	Overall        int           `json:"overall"`
+	Scores         speech.Scores `json:"scores"`
+	WordsPerMinute int           `json:"wordsPerMinute"`
+	FillerCount    int           `json:"fillerCount"`
+	LongPauses     int           `json:"longPauses"`
+}
+
+// traineeRecording is what an attendee sees. Feedback appears only once the
+// coach has shared it.
+type traineeRecording struct {
+	ID              string         `json:"id"`
+	Kind            string         `json:"kind"`
+	ContentType     string         `json:"contentType"`
+	Topic           string         `json:"topic"`
+	Status          string         `json:"status"` // processing, waiting (for the coach), shared, failed
+	DurationSeconds float64        `json:"durationSeconds"`
+	CreatedAt       time.Time      `json:"createdAt"`
+	SessionTitle    string         `json:"sessionTitle,omitempty"`
+	PlayURL         string         `json:"playUrl,omitempty"`
+	SharedAt        *time.Time     `json:"sharedAt,omitempty"`
+	Feedback        *coachFeedback `json:"feedback,omitempty"`
+	CoachNote       string         `json:"coachNote,omitempty"`
+	Score           *scoreLine     `json:"score,omitempty"`
+}
+
+func parseAI(r store.Recording) (coachAI, bool) {
+	var ai coachAI
+	if len(r.AI) == 0 || json.Unmarshal(r.AI, &ai) != nil {
+		return ai, false
+	}
+	return ai, true
+}
+
+func scoreOf(r store.Recording) *scoreLine {
+	ai, ok := parseAI(r)
+	if !ok {
+		return nil
+	}
+	line := &scoreLine{ID: strconv.FormatInt(r.ID, 10), At: r.CreatedAt, Overall: ai.Overall, Scores: ai.Scores}
+	if ai.Metrics != nil {
+		line.WordsPerMinute, line.FillerCount, line.LongPauses = ai.Metrics.WordsPerMinute, ai.Metrics.FillerCount, ai.Metrics.LongPauses
+	}
+	return line
+}
+
+func (s *Server) traineeView(r store.Recording, sessions map[int64]string, withPlay bool) traineeRecording {
+	out := traineeRecording{ID: strconv.FormatInt(r.ID, 10), Kind: r.Kind, ContentType: r.ContentType, Topic: r.Topic,
+		DurationSeconds: r.DurationSeconds, CreatedAt: r.CreatedAt}
+	if r.SessionID != nil {
+		out.SessionTitle = sessions[*r.SessionID]
+	}
+	switch r.Status {
+	case store.RecShared:
+		out.Status = "shared"
+		var fb coachFeedback
+		if json.Unmarshal(r.Feedback, &fb) == nil {
+			fb = cleanFeedback(fb)
+			out.Feedback = &fb
+		}
+		out.CoachNote, out.SharedAt, out.Score = r.CoachNote, r.SharedAt, scoreOf(r)
+	case store.RecReview:
+		out.Status = "waiting"
+	case store.RecFailed:
+		out.Status = "failed"
+	default:
+		out.Status = "processing"
+	}
+	if withPlay && r.Status != store.RecUploading && s.cfg.Media != nil {
+		if u, err := s.cfg.Media.ReadURL(r.Object, playLinkTTL); err == nil {
+			out.PlayURL = u
+		}
+	}
+	return out
+}
+
+func (s *Server) sessionTitles(ctx context.Context) map[int64]string {
+	out := map[int64]string{}
+	sessions, err := s.store.ListCoachSessions(ctx)
+	if err != nil {
+		s.log.Error("list coach sessions", "err", err)
+	}
+	for _, cs := range sessions {
+		out[cs.ID] = cs.Title
+	}
+	return out
+}
+
+// ------------------------------------------------------------ coach (admin)
+
+// GET /v1/admin/coach: sessions, attendees and requests.
+func (s *Server) adminCoachOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sessions, err := s.store.ListCoachSessions(ctx)
+	if err != nil {
+		s.serverError(w, "list coach sessions", err)
+		return
+	}
+	trainees, err := s.store.ListTrainees(ctx)
+	if err != nil {
+		s.serverError(w, "list trainees", err)
+		return
+	}
+	recs, err := s.store.ListRecordings(ctx, 0)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	requests, err := s.store.ListCoachRequests(ctx)
+	if err != nil {
+		s.serverError(w, "list coach requests", err)
+		return
+	}
+	views := make([]adminTrainee, 0, len(trainees))
+	for _, t := range trainees {
+		views = append(views, s.adminTraineeView(ctx, t, recs))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": sessions, "trainees": views, "requests": requests, "storageReady": s.cfg.Media != nil,
+	})
+}
+
+func (s *Server) adminAddCoachSession(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Title  string `json:"title"`
+		HeldOn string `json:"heldOn"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	in.Title = clip(strings.TrimSpace(in.Title), 120)
+	if _, err := time.Parse("2006-01-02", in.HeldOn); err != nil {
+		writeError(w, http.StatusBadRequest, "heldOn must be a date like 2027-01-10")
+		return
+	}
+	if in.Title == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	cs, err := s.store.AddCoachSession(r.Context(), in.Title, in.HeldOn)
+	if err != nil {
+		s.serverError(w, "add coach session", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, cs)
+}
+
+func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		FirstName string `json:"firstName"`
+		LastName  string `json:"lastName"`
+		Consent   bool   `json:"consent"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	t := store.Trainee{FirstName: clip(strings.TrimSpace(in.FirstName), 80), LastName: clip(strings.TrimSpace(in.LastName), 80)}
+	if t.FirstName == "" {
+		writeError(w, http.StatusBadRequest, "firstName is required")
+		return
+	}
+	if in.Consent {
+		now := time.Now().UTC()
+		t.ConsentAt = &now
+	}
+	t, err := s.store.AddTrainee(r.Context(), t)
+	if err != nil {
+		s.serverError(w, "add trainee", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, nil))
+}
+
+func (s *Server) adminUpdateTrainee(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	var in struct {
+		FirstName *string `json:"firstName"`
+		LastName  *string `json:"lastName"`
+		Consent   *bool   `json:"consent"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	for _, p := range []*string{in.FirstName, in.LastName} {
+		if p != nil {
+			*p = clip(strings.TrimSpace(*p), 80)
+		}
+	}
+	if in.FirstName != nil && *in.FirstName == "" {
+		writeError(w, http.StatusBadRequest, "firstName can't be empty")
+		return
+	}
+	t, err := s.store.UpdateTrainee(r.Context(), id, store.TraineeUpdate{FirstName: in.FirstName, LastName: in.LastName, Consent: in.Consent})
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "update trainee", err)
+		return
+	}
+	recs, _ := s.store.ListRecordings(r.Context(), id)
+	writeJSON(w, http.StatusOK, s.adminTraineeView(r.Context(), t, recs))
+}
+
+// DELETE /v1/admin/coach/trainees/{id}: the profile and every recording.
+func (s *Server) adminDeleteTrainee(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	recs, err := s.store.ListRecordings(r.Context(), id)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	for _, rec := range recs {
+		s.deleteMedia(r.Context(), rec)
+	}
+	if err := s.store.DeleteTrainee(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	} else if err != nil {
+		s.serverError(w, "delete trainee", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) deleteMedia(ctx context.Context, rec store.Recording) {
+	if s.cfg.Media == nil || rec.Object == "" {
+		return
+	}
+	if err := s.cfg.Media.Delete(ctx, rec.Object); err != nil {
+		s.log.Error("coach: delete media", "recording", rec.ID, "err", err)
+	}
+}
+
+// POST /v1/admin/coach/trainees/{id}/invite: a link that joins the profile
+// to whoever opens it and signs in. It works once, for a day.
+func (s *Server) adminInvite(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	t, err := s.store.GetTrainee(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	if t.UID != "" {
+		coachError(w, http.StatusConflict, "linked", "this attendee is already joined to an account")
+		return
+	}
+	code := randomToken(24)
+	expires := time.Now().Add(inviteTTL).UTC()
+	if err := s.store.AddInvite(r.Context(), hashInvite(code), id, expires); err != nil {
+		s.serverError(w, "add invite", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"url": s.cfg.SiteURL + "/training?invite=" + code, "expiresAt": expires})
+}
+
+func (s *Server) adminUnlinkTrainee(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err := s.store.UnlinkTrainee(r.Context(), id); errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	} else if err != nil {
+		s.serverError(w, "unlink trainee", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"unlinked": true})
+}
+
+// POST /v1/admin/coach/windows {"email"}: opens a 1-hour upload window for
+// the account with this email, making (or reusing) its attendee profile.
+// That also unlocks their Training with a coach section.
+func (s *Server) adminOpenWindowByEmail(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Email string `json:"email"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	u, err := s.store.FindUserByEmail(r.Context(), strings.TrimSpace(in.Email))
+	if errors.Is(err, store.ErrNotFound) {
+		coachError(w, http.StatusNotFound, "no_account", "no account uses that email yet: ask them to sign up first")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "find user by email", err)
+		return
+	}
+	t, err := s.store.GetTraineeByUID(r.Context(), u.UID)
+	if errors.Is(err, store.ErrNotFound) {
+		first, last, _ := strings.Cut(strings.TrimSpace(u.DisplayName), " ")
+		if first == "" {
+			first = strings.Split(u.Email, "@")[0]
+		}
+		t, err = s.store.AddTrainee(r.Context(), store.Trainee{FirstName: clip(first, 80), LastName: clip(strings.TrimSpace(last), 80), UID: u.UID})
+	}
+	if err != nil {
+		s.serverError(w, "trainee for window", err)
+		return
+	}
+	s.windowAction(w, r, t, "open")
+}
+
+// POST /v1/admin/coach/trainees/{id}/window {"action": open|extend|close}
+func (s *Server) adminWindow(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	var in struct {
+		Action string `json:"action"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	t, err := s.store.GetTrainee(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	s.windowAction(w, r, t, in.Action)
+}
+
+func (s *Server) windowAction(w http.ResponseWriter, r *http.Request, t store.Trainee, action string) {
+	ctx := r.Context()
+	if t.UID == "" {
+		coachError(w, http.StatusConflict, "not_linked", "this attendee has no account yet: send them an invite link first")
+		return
+	}
+	now := time.Now().UTC()
+	cur, err := s.store.CurrentUploadWindow(ctx, t.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, "current upload window", err)
+		return
+	}
+	hasOpen := err == nil && now.Before(cur.ClosesAt) && cur.Used < cur.MaxUploads
+	var win store.UploadWindow
+	switch action {
+	case "open":
+		win, err = s.store.OpenUploadWindow(ctx, t.ID, now.Add(uploadWindowLength), uploadWindowMax)
+	case "extend":
+		if !hasOpen {
+			win, err = s.store.OpenUploadWindow(ctx, t.ID, now.Add(uploadWindowLength), uploadWindowMax)
+		} else {
+			win, err = s.store.SetUploadWindowClose(ctx, cur.ID, cur.ClosesAt.Add(uploadWindowLength))
+		}
+	case "close":
+		if !hasOpen {
+			writeJSON(w, http.StatusOK, map[string]any{"window": nil})
+			return
+		}
+		win, err = s.store.SetUploadWindowClose(ctx, cur.ID, now)
+	default:
+		writeError(w, http.StatusBadRequest, "action must be open, extend or close")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "upload window", err)
+		return
+	}
+	if action != "close" {
+		if err := s.store.DeleteCoachRequest(ctx, t.UID); err != nil {
+			s.log.Error("delete coach request", "err", err)
+		}
+	}
+	recs, _ := s.store.ListRecordings(ctx, t.ID)
+	view := s.adminTraineeView(ctx, t, recs)
+	view.Window = viewWindow(win, now)
+	writeJSON(w, http.StatusOK, map[string]any{"trainee": view, "window": view.Window})
+}
+
+func (s *Server) adminListTraineeRecordings(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	t, err := s.store.GetTrainee(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	recs, err := s.store.ListRecordings(r.Context(), id)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	out := make([]adminRecording, 0, len(recs))
+	for _, rec := range recs {
+		rec.AI = nil // the list stays small; one recording has it all
+		out = append(out, adminRecording{Recording: rec, TraineeName: strings.TrimSpace(t.FirstName + " " + t.LastName)})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"trainee": s.adminTraineeView(r.Context(), t, recs), "recordings": out})
+}
+
+type newRecording struct {
+	TraineeID       int64   `json:"traineeId"`
+	SessionID       int64   `json:"sessionId"`
+	Kind            string  `json:"kind"`
+	ContentType     string  `json:"contentType"`
+	Size            int64   `json:"size"`
+	DurationSeconds float64 `json:"durationSeconds"`
+	Topic           string  `json:"topic"`
+}
+
+// checkNewRecording validates the request and returns the file extension.
+func checkNewRecording(w http.ResponseWriter, in *newRecording) (string, bool) {
+	types, ok := coachContentTypes[in.Kind]
+	if !ok {
+		coachError(w, http.StatusBadRequest, "bad_kind", "kind must be video or audio")
+		return "", false
+	}
+	in.ContentType = strings.ToLower(strings.TrimSpace(strings.SplitN(in.ContentType, ";", 2)[0]))
+	ext, ok := types[in.ContentType]
+	if !ok {
+		coachError(w, http.StatusBadRequest, "bad_type", "this file type isn't supported: "+in.ContentType)
+		return "", false
+	}
+	limit := int64(coachMaxVideoBytes)
+	if in.Kind == "audio" {
+		limit = coachMaxAudioBytes
+	}
+	if in.Size <= 0 || in.Size > limit {
+		coachError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("files can be at most %d MB", limit>>20))
+		return "", false
+	}
+	if in.DurationSeconds > coachMaxSeconds+5 {
+		coachError(w, http.StatusBadRequest, "too_long", "recordings can be at most 5 minutes")
+		return "", false
+	}
+	in.Topic = clip(strings.TrimSpace(in.Topic), 200)
+	return ext, true
+}
+
+// createRecording saves the row and returns it with a signed upload link.
+func (s *Server) createRecording(w http.ResponseWriter, r *http.Request, in newRecording, ext, by string) {
+	rec := store.Recording{
+		TraineeID: in.TraineeID, Kind: in.Kind, ContentType: in.ContentType, Topic: in.Topic, UploadedBy: by,
+		Status: store.RecUploading, DurationSeconds: max(0, in.DurationSeconds),
+		Object: fmt.Sprintf("coach/%d/%s.%s", in.TraineeID, randomToken(12), ext),
+	}
+	if in.SessionID > 0 {
+		sid := in.SessionID
+		rec.SessionID = &sid
+	}
+	rec, err := s.store.AddRecording(r.Context(), rec)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee or session not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "add recording", err)
+		return
+	}
+	link, err := s.cfg.Media.UploadURL(rec.Object, rec.ContentType, uploadLinkTTL)
+	if err != nil {
+		s.serverError(w, "sign upload link", err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"recording": rec,
+		"upload":    map[string]any{"url": link, "method": "PUT", "headers": map[string]string{"Content-Type": rec.ContentType}},
+	})
+}
+
+// POST /v1/admin/coach/recordings: starts a recording for an attendee.
+func (s *Server) adminNewRecording(w http.ResponseWriter, r *http.Request) {
+	if !s.coachReady(w) {
+		return
+	}
+	var in newRecording
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	ext, ok := checkNewRecording(w, &in)
+	if !ok {
+		return
+	}
+	t, err := s.store.GetTrainee(r.Context(), in.TraineeID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	if t.ConsentAt == nil {
+		coachError(w, http.StatusConflict, "consent", "tick \"Agreed to be recorded\" for this attendee first")
+		return
+	}
+	s.createRecording(w, r, in, ext, "coach")
+}
+
+// POST /v1/admin/coach/recordings/{id}/uploaded and .../analyze: runs the
+// AI on the uploaded file and answers when the draft is ready.
+func (s *Server) adminRecordingUploaded(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	var in struct {
+		DurationSeconds float64 `json:"durationSeconds"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &in) {
+		return
+	}
+	rec, err := s.store.GetRecording(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get recording", err)
+		return
+	}
+	if rec.Status == store.RecShared {
+		coachError(w, http.StatusConflict, "shared", "this feedback is already shared: stop sharing it first to run the AI again")
+		return
+	}
+	s.finishUpload(w, r, rec, in.DurationSeconds, true)
+}
+
+func (s *Server) finishUpload(w http.ResponseWriter, r *http.Request, rec store.Recording, duration float64, admin bool) {
+	if !s.coachReady(w) {
+		return
+	}
+	if duration > 0 && rec.DurationSeconds == 0 {
+		d := min(duration, coachMaxSeconds+5)
+		rec.DurationSeconds = d
+		if _, err := s.store.UpdateRecording(r.Context(), rec.ID, store.RecordingUpdate{DurationSeconds: &d}); err != nil {
+			s.serverError(w, "update recording", err)
+			return
+		}
+	}
+	// Keep going if the phone leaves the page: the coach sees the result later.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 4*time.Minute)
+	defer cancel()
+	rec = s.analyzeRecording(ctx, rec)
+	if admin {
+		out := adminRecording{Recording: rec}
+		if u, err := s.cfg.Media.ReadURL(rec.Object, playLinkTTL); err == nil {
+			out.PlayURL = u
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionTitles(ctx), true))
+}
+
+// analyzeRecording transcribes the file from storage and has the coach AI
+// draft the feedback. Failures are saved on the recording.
+func (s *Server) analyzeRecording(ctx context.Context, rec store.Recording) store.Recording {
+	fail := func(msg string, err error) store.Recording {
+		if err != nil {
+			s.log.Error("coach: analyze", "recording", rec.ID, "err", err)
+		}
+		st := store.RecFailed
+		out, uerr := s.store.UpdateRecording(ctx, rec.ID, store.RecordingUpdate{Status: &st, Error: &msg})
+		if uerr != nil {
+			s.log.Error("coach: save failure", "err", uerr)
+			rec.Status, rec.Error = st, msg
+			return rec
+		}
+		return out
+	}
+	urlT, ok := s.cfg.Transcriber.(speech.URLTranscriber)
+	if !ok || s.cfg.Coach == nil {
+		return fail("The AI coach isn't set up on the server yet.", nil)
+	}
+	st, none := store.RecAnalysing, ""
+	if updated, err := s.store.UpdateRecording(ctx, rec.ID, store.RecordingUpdate{Status: &st, Error: &none}); err == nil {
+		rec = updated
+	}
+	link, err := s.cfg.Media.ReadURL(rec.Object, 30*time.Minute)
+	if err != nil {
+		return fail("The recording couldn't be read.", err)
+	}
+	sttCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
+	words, err := urlT.TranscribeURL(sttCtx, link, coachLang)
+	cancel()
+	if errors.Is(err, speech.ErrBadAudio) {
+		return fail("The recording couldn't be read. Check that the upload finished, then try again.", err)
+	}
+	if err != nil {
+		return fail("Transcription failed. Please try again.", err)
+	}
+	tokens, metrics := speech.Analyze(words, coachLang)
+	if metrics.WordCount < minSpeechWords {
+		return fail("We couldn't hear enough speech in this recording.", nil)
+	}
+	duration := rec.DurationSeconds
+	if duration <= 0 {
+		duration = tokens[len(tokens)-1].E
+	}
+	if duration > coachMaxSeconds+10 {
+		return fail("This recording is longer than 5 minutes.", nil)
+	}
+	duration = min(duration, coachMaxSeconds)
+	coachCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	fb, err := s.cfg.Coach.Evaluate(coachCtx, speech.CoachInput{
+		Topic: rec.Topic, Lang: coachLang, DurationSeconds: duration, Metrics: metrics,
+		Transcript: speech.PromptTranscript(tokens),
+	})
+	cancel()
+	if err != nil {
+		return fail("The AI couldn't review this recording. Please try again.", err)
+	}
+	ai := coachAI{
+		speechBody: speechBody{Topic: rec.Topic, Lang: coachLang, DurationSeconds: duration, Overall: fb.Overall, Scores: fb.Scores,
+			Story: &fb.Story, Metrics: &metrics, Moments: fb.Moments, Strengths: fb.Strengths, NextStep: fb.NextStep, Transcript: tokens},
+		Draft: draftFeedback(fb),
+	}
+	aiRaw, _ := json.Marshal(ai)
+	draftRaw, _ := json.Marshal(ai.Draft)
+	review := store.RecReview
+	out, err := s.store.UpdateRecording(ctx, rec.ID, store.RecordingUpdate{
+		Status: &review, Error: &none, DurationSeconds: &duration, AI: aiRaw, Feedback: draftRaw,
+	})
+	if err != nil {
+		s.log.Error("coach: save analysis", "err", err)
+		return rec
+	}
+	return out
+}
+
+func (s *Server) adminGetRecording(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	rec, err := s.store.GetRecording(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get recording", err)
+		return
+	}
+	out := adminRecording{Recording: rec}
+	if t, err := s.store.GetTrainee(r.Context(), rec.TraineeID); err == nil {
+		out.TraineeName = strings.TrimSpace(t.FirstName + " " + t.LastName)
+	}
+	if s.cfg.Media != nil && rec.Status != store.RecUploading {
+		if u, err := s.cfg.Media.ReadURL(rec.Object, playLinkTTL); err == nil {
+			out.PlayURL = u
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// PATCH /v1/admin/coach/recordings/{id}: edit the feedback and note, move it
+// to another session, and share it with the attendee (or stop sharing).
+func (s *Server) adminUpdateRecording(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	var in struct {
+		Feedback  *coachFeedback `json:"feedback"`
+		CoachNote *string        `json:"coachNote"`
+		SessionID *int64         `json:"sessionId"`
+		Shared    *bool          `json:"shared"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	rec, err := s.store.GetRecording(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get recording", err)
+		return
+	}
+	var upd store.RecordingUpdate
+	if in.Feedback != nil {
+		upd.Feedback, _ = json.Marshal(cleanFeedback(*in.Feedback))
+	}
+	if in.CoachNote != nil {
+		note := clip(strings.TrimSpace(*in.CoachNote), 2000)
+		upd.CoachNote = &note
+	}
+	if in.SessionID != nil {
+		upd.SessionID = in.SessionID
+	}
+	if in.Shared != nil {
+		if rec.Status != store.RecReview && rec.Status != store.RecShared {
+			coachError(w, http.StatusConflict, "not_ready", "the AI feedback isn't ready yet")
+			return
+		}
+		st := store.RecReview
+		if *in.Shared {
+			st = store.RecShared
+		}
+		upd.Status, upd.Shared = &st, in.Shared
+		if *in.Shared && rec.Status == store.RecShared {
+			upd.Shared = nil // keep the first shared time
+		}
+	}
+	rec, err = s.store.UpdateRecording(r.Context(), id, upd)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee or session not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "update recording", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, adminRecording{Recording: rec})
+}
+
+func (s *Server) adminDeleteRecording(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	rec, err := s.store.GetRecording(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get recording", err)
+		return
+	}
+	s.deleteMedia(r.Context(), rec)
+	if err := s.store.DeleteRecording(r.Context(), id); err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, "delete recording", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+// ------------------------------------------------------------ attendees
+
+// GET /v1/coach/me: whether the section is unlocked, the upload window, and
+// the attendee's recordings and progress.
+func (s *Server) coachMe(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	u := userFrom(ctx)
+	out := map[string]any{"linked": false, "requested": false, "window": nil, "recordings": []traineeRecording{}, "progress": []scoreLine{}}
+	reqs, err := s.store.ListCoachRequests(ctx)
+	if err != nil {
+		s.serverError(w, "list coach requests", err)
+		return
+	}
+	for _, q := range reqs {
+		if q.UID == u.UID {
+			out["requested"] = true
+		}
+	}
+	t, err := s.store.GetTraineeByUID(ctx, u.UID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	out["linked"], out["firstName"] = true, t.FirstName
+	if win, err := s.store.CurrentUploadWindow(ctx, t.ID); err == nil {
+		out["window"] = viewWindow(win, time.Now())
+	}
+	recs, err := s.store.ListRecordings(ctx, t.ID)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	titles := s.sessionTitles(ctx)
+	views := []traineeRecording{}
+	progress := []scoreLine{}
+	for _, rec := range recs {
+		if rec.Status == store.RecUploading && time.Since(rec.CreatedAt) > 3*time.Hour {
+			continue // an upload that never finished
+		}
+		v := s.traineeView(rec, titles, false)
+		views = append(views, v)
+		if v.Score != nil {
+			progress = append([]scoreLine{*v.Score}, progress...) // oldest first
+		}
+	}
+	out["recordings"], out["progress"] = views, progress
+	writeJSON(w, http.StatusOK, out)
+}
+
+// POST /v1/coach/claim {"code"}: joins the invite's profile to this account.
+func (s *Server) coachClaim(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Code string `json:"code"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	code := strings.TrimSpace(in.Code)
+	if code == "" || len(code) > 100 {
+		coachError(w, http.StatusBadRequest, "invalid", "this link isn't valid")
+		return
+	}
+	u := userFrom(r.Context())
+	// Opening the same link again after it worked is fine.
+	traineeID, err := s.store.UseInvite(r.Context(), hashInvite(code), time.Now())
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		coachError(w, http.StatusNotFound, "invalid", "this link isn't valid")
+		return
+	case errors.Is(err, store.ErrUsed):
+		if _, terr := s.store.GetTraineeByUID(r.Context(), u.UID); terr == nil {
+			writeJSON(w, http.StatusOK, map[string]bool{"linked": true})
+			return
+		}
+		coachError(w, http.StatusGone, "used", "this link has already been used: ask your coach for a new one")
+		return
+	case errors.Is(err, store.ErrExpired):
+		coachError(w, http.StatusGone, "expired", "this link has expired: ask your coach for a new one")
+		return
+	case err != nil:
+		s.serverError(w, "use invite", err)
+		return
+	}
+	if _, err := s.store.LinkTrainee(r.Context(), traineeID, u.UID); errors.Is(err, store.ErrConflict) {
+		coachError(w, http.StatusConflict, "other_account", "this link belongs to another account")
+		return
+	} else if errors.Is(err, store.ErrNotFound) {
+		coachError(w, http.StatusNotFound, "invalid", "this link isn't valid")
+		return
+	} else if err != nil {
+		s.serverError(w, "link trainee", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"linked": true})
+}
+
+// POST /v1/coach/request: "Let my coach record me".
+func (s *Server) coachRequest(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.AddCoachRequest(r.Context(), userFrom(r.Context()).UID); err != nil {
+		s.serverError(w, "add coach request", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"requested": true})
+}
+
+// POST /v1/coach/recordings: an attendee starts an upload during their window.
+func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
+	if !s.coachReady(w) {
+		return
+	}
+	var in newRecording
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	in.SessionID = 0
+	ext, ok := checkNewRecording(w, &in)
+	if !ok {
+		return
+	}
+	u := userFrom(r.Context())
+	t, err := s.store.GetTraineeByUID(r.Context(), u.UID)
+	if errors.Is(err, store.ErrNotFound) {
+		coachError(w, http.StatusForbidden, "locked", "ask your coach to open recording for you")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	win, err := s.store.CurrentUploadWindow(r.Context(), t.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		coachError(w, http.StatusForbidden, "closed", "recording is closed: ask your coach to open it again")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "current upload window", err)
+		return
+	}
+	took, err := s.store.TakeUploadSlot(r.Context(), win.ID, time.Now())
+	if err != nil {
+		s.serverError(w, "take upload slot", err)
+		return
+	}
+	if !took {
+		code, msg := "closed", "recording is closed: ask your coach to open it again"
+		if time.Now().Before(win.ClosesAt) {
+			code, msg = "full", "you've sent the most recordings for this hour: ask your coach for more"
+		}
+		coachError(w, http.StatusForbidden, code, msg)
+		return
+	}
+	if t.ConsentAt == nil {
+		yes := true // recording themselves on their own phone is their agreement
+		if _, err := s.store.UpdateTrainee(r.Context(), t.ID, store.TraineeUpdate{Consent: &yes}); err != nil {
+			s.log.Error("coach: self consent", "err", err)
+		}
+	}
+	in.TraineeID = t.ID
+	s.createRecording(w, r, in, ext, "trainee")
+}
+
+// ownRecording loads one of the signed-in attendee's recordings.
+func (s *Server) ownRecording(w http.ResponseWriter, r *http.Request) (store.Recording, bool) {
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return store.Recording{}, false
+	}
+	t, err := s.store.GetTraineeByUID(r.Context(), userFrom(r.Context()).UID)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return store.Recording{}, false
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return store.Recording{}, false
+	}
+	rec, err := s.store.GetRecording(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && rec.TraineeID != t.ID) {
+		writeError(w, http.StatusNotFound, "recording not found")
+		return store.Recording{}, false
+	}
+	if err != nil {
+		s.serverError(w, "get recording", err)
+		return store.Recording{}, false
+	}
+	return rec, true
+}
+
+// POST /v1/coach/recordings/{id}/uploaded: the attendee's upload finished.
+func (s *Server) coachRecordingUploaded(w http.ResponseWriter, r *http.Request) {
+	rec, ok := s.ownRecording(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		DurationSeconds float64 `json:"durationSeconds"`
+	}
+	if r.ContentLength != 0 && !decodeJSON(w, r, &in) {
+		return
+	}
+	if rec.Status != store.RecUploading || rec.UploadedBy != "trainee" {
+		writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionTitles(r.Context()), true))
+		return
+	}
+	s.finishUpload(w, r, rec, in.DurationSeconds, false)
+}
+
+func (s *Server) coachGetRecording(w http.ResponseWriter, r *http.Request) {
+	rec, ok := s.ownRecording(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionTitles(r.Context()), true))
+}

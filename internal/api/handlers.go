@@ -44,7 +44,13 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 // --- users ---
 
 func (s *Server) getMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, userFrom(r.Context()))
+	u := userFrom(r.Context())
+	_, err := s.store.GetTraineeByUID(r.Context(), u.UID)
+	writeJSON(w, http.StatusOK, struct {
+		*store.User
+		IsAdmin     bool `json:"isAdmin"`
+		CoachLinked bool `json:"coachLinked"` // Training with a coach is unlocked
+	}{u, s.isAdminUser(u), err == nil})
 }
 
 func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) {
