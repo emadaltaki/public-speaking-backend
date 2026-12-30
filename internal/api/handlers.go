@@ -27,6 +27,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		database = "memory (data is lost on restart: set DATABASE_URL)"
 	}
 	out := map[string]string{"status": status, "database": database}
+	// Which features are switched on, never the settings' values.
+	out["coachStorage"] = onOff(s.cfg.Media != nil)
+	out["aiCoach"] = onOff(s.cfg.Coach != nil)
+	out["admins"] = strconv.Itoa(len(s.cfg.AdminEmails))
 	if s.cfg.BuildInfo != "" {
 		out["build"] = s.cfg.BuildInfo
 	}
@@ -384,4 +388,11 @@ func (l *rateLimiter) allow(key string) bool {
 	}
 	l.hits[key] = append(recent, now)
 	return true
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }
