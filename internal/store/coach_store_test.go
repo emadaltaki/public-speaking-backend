@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -19,6 +20,16 @@ func TestCoachStoreContract(t *testing.T) {
 			}
 			if u, err := st.FindUserByEmail(ctx, uid+"@example.COM"); err != nil || u.UID != uid {
 				t.Fatalf("find by email: %v %+v", err, u)
+			}
+			// Any part of the name or email finds them; every word has to match.
+			for q, want := range map[string]bool{"doe " + uid: true, strings.ToUpper(uid): true, "pat " + uid + "@exam": true, uid + " nobody": false, uid + "%": false} {
+				found, err := st.SearchUsers(ctx, q, 5)
+				if err != nil || (len(found) == 1 && found[0].UID == uid) != want {
+					t.Fatalf("search %q: %v %+v", q, err, found)
+				}
+			}
+			if all, err := st.SearchUsers(ctx, "", 1); err != nil || len(all) != 1 {
+				t.Fatalf("latest users: %v %+v", err, all)
 			}
 
 			cs, err := st.AddCoachSession(ctx, "Toronto", "2027-01-10")

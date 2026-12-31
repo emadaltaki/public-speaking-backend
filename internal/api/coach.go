@@ -334,8 +334,32 @@ func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 		FirstName string `json:"firstName"`
 		LastName  string `json:"lastName"`
 		Consent   bool   `json:"consent"`
+		UID       string `json:"uid"` // someone with an account, from the user search
 	}
 	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if in.UID != "" {
+		u, err := s.store.GetUser(r.Context(), in.UID)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "that account doesn't exist anymore")
+			return
+		}
+		if err != nil {
+			s.serverError(w, "get user to add", err)
+			return
+		}
+		t, err := s.traineeForUser(r.Context(), u)
+		if err != nil {
+			s.serverError(w, "add trainee for user", err)
+			return
+		}
+		recs, err := s.store.ListRecordings(r.Context(), t.ID)
+		if err != nil {
+			s.serverError(w, "list recordings", err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, recs))
 		return
 	}
 	t := store.Trainee{FirstName: clip(strings.TrimSpace(in.FirstName), 80), LastName: clip(strings.TrimSpace(in.LastName), 80)}
@@ -353,6 +377,59 @@ func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, nil))
+}
+
+// traineeForUser is the attendee profile joined to an account, made from the
+// account's name the first time.
+func (s *Server) traineeForUser(ctx context.Context, u store.User) (store.Trainee, error) {
+	t, err := s.store.GetTraineeByUID(ctx, u.UID)
+	if !errors.Is(err, store.ErrNotFound) {
+		return t, err
+	}
+	first, last, _ := strings.Cut(strings.TrimSpace(u.DisplayName), " ")
+	if first == "" {
+		first = strings.Split(u.Email, "@")[0]
+	}
+	t, err = s.store.AddTrainee(ctx, store.Trainee{FirstName: clip(first, 80), LastName: clip(strings.TrimSpace(last), 80), UID: u.UID})
+	if errors.Is(err, store.ErrConflict) { // a second tap got there first
+		return s.store.GetTraineeByUID(ctx, u.UID)
+	}
+	return t, err
+}
+
+type userMatch struct {
+	UID       string `json:"uid"`
+	Name      string `json:"name"`
+	Email     string `json:"email"`
+	TraineeID int64  `json:"traineeId,omitempty"` // already an attendee
+}
+
+// GET /v1/admin/coach/users?q=: accounts to add as attendees, by any part of
+// their name or email. Without q, the people seen most recently.
+func (s *Server) adminSearchUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.SearchUsers(r.Context(), clip(strings.TrimSpace(r.URL.Query().Get("q")), 100), 21)
+	if err != nil {
+		s.serverError(w, "search users", err)
+		return
+	}
+	trainees, err := s.store.ListTrainees(r.Context())
+	if err != nil {
+		s.serverError(w, "list trainees", err)
+		return
+	}
+	byUID := map[string]int64{}
+	for _, t := range trainees {
+		if t.UID != "" {
+			byUID[t.UID] = t.ID
+		}
+	}
+	out := []userMatch{}
+	for _, u := range users {
+		if len(out) < 20 && u.UID != userFrom(r.Context()).UID { // not the coach
+			out = append(out, userMatch{UID: u.UID, Name: u.DisplayName, Email: u.Email, TraineeID: byUID[u.UID]})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
 func (s *Server) adminUpdateTrainee(w http.ResponseWriter, r *http.Request) {
@@ -490,14 +567,7 @@ func (s *Server) adminOpenWindowByEmail(w http.ResponseWriter, r *http.Request) 
 		s.serverError(w, "find user by email", err)
 		return
 	}
-	t, err := s.store.GetTraineeByUID(r.Context(), u.UID)
-	if errors.Is(err, store.ErrNotFound) {
-		first, last, _ := strings.Cut(strings.TrimSpace(u.DisplayName), " ")
-		if first == "" {
-			first = strings.Split(u.Email, "@")[0]
-		}
-		t, err = s.store.AddTrainee(r.Context(), store.Trainee{FirstName: clip(first, 80), LastName: clip(strings.TrimSpace(last), 80), UID: u.UID})
-	}
+	t, err := s.traineeForUser(r.Context(), u)
 	if err != nil {
 		s.serverError(w, "trainee for window", err)
 		return

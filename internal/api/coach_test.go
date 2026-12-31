@@ -212,6 +212,44 @@ func TestCoachFlow(t *testing.T) {
 	}
 }
 
+func TestCoachAddsPeopleFromUserSearch(t *testing.T) {
+	h, _, _, _ := newCoachServer(t)
+	for _, who := range []string{"coach", "alice", "bob"} {
+		do(t, h, "GET", "/v1/me", who, nil) // signs them up
+	}
+	search := func(q string) []any {
+		t.Helper()
+		rec, body := do(t, h, "GET", "/v1/admin/coach/users?q="+url.QueryEscape(q), "coach", nil)
+		if rec.Code != 200 {
+			t.Fatalf("search %q: %d %v", q, rec.Code, body)
+		}
+		return body["users"].([]any)
+	}
+	if rec, _ := do(t, h, "GET", "/v1/admin/coach/users?q=a", "alice", nil); rec.Code != 403 {
+		t.Fatalf("an attendee searching users: %d", rec.Code)
+	}
+	if all := search(""); len(all) != 2 { // everyone but the coach
+		t.Fatalf("latest users: %v", all)
+	}
+	found := search("SMITH al")
+	if len(found) != 1 || found[0].(map[string]any)["uid"] != "alice" || found[0].(map[string]any)["traineeId"] != nil {
+		t.Fatalf("by last name: %v", found)
+	}
+	rec, tr := do(t, h, "POST", "/v1/admin/coach/trainees", "coach", map[string]any{"uid": "alice"})
+	if rec.Code != 201 || tr["firstName"] != "Alice" || tr["lastName"] != "Smith" || tr["linked"] != true || tr["email"] != "alice@example.com" {
+		t.Fatalf("add from search: %d %v", rec.Code, tr)
+	}
+	if rec, again := do(t, h, "POST", "/v1/admin/coach/trainees", "coach", map[string]any{"uid": "alice"}); rec.Code != 201 || again["id"] != tr["id"] {
+		t.Fatalf("adding twice: %d %v", rec.Code, again)
+	}
+	if found = search("alice@"); num(found[0].(map[string]any)["traineeId"]) != num(tr["id"]) {
+		t.Fatalf("already an attendee: %v", found)
+	}
+	if rec, _ := do(t, h, "POST", "/v1/admin/coach/trainees", "coach", map[string]any{"uid": "nobody"}); rec.Code != 404 {
+		t.Fatalf("unknown account: %d", rec.Code)
+	}
+}
+
 func TestCoachWindowByEmailCreatesProfile(t *testing.T) {
 	h, _, _, _ := newCoachServer(t)
 	if rec, body := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "nobody@example.com"}); rec.Code != 404 || body["code"] != "no_account" {

@@ -120,6 +120,10 @@ type CoachStore interface {
 	LinkTrainee(ctx context.Context, id int64, uid string) (Trainee, error)
 	UnlinkTrainee(ctx context.Context, id int64) error
 	FindUserByEmail(ctx context.Context, email string) (User, error)
+	// SearchUsers finds accounts whose name or email contains every word of the
+	// query, most recently seen first. An empty query lists the latest ones.
+	// Profile pictures are left out.
+	SearchUsers(ctx context.Context, query string, limit int) ([]User, error)
 
 	AddRecording(ctx context.Context, r Recording) (Recording, error)
 	GetRecording(ctx context.Context, id int64) (Recording, error)

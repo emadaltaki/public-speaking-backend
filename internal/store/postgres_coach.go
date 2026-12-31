@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -161,6 +162,32 @@ func (p *Postgres) UnlinkTrainee(ctx context.Context, id int64) error {
 func (p *Postgres) FindUserByEmail(ctx context.Context, email string) (User, error) {
 	return scanUser(p.pool.QueryRow(ctx,
 		`SELECT `+userCols+` FROM users WHERE lower(email) = lower($1) AND $1 <> '' ORDER BY last_seen_at DESC LIMIT 1`, email))
+}
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func (p *Postgres) SearchUsers(ctx context.Context, query string, limit int) ([]User, error) {
+	patterns := []string{}
+	for _, w := range strings.Fields(query) {
+		patterns = append(patterns, "%"+likeEscaper.Replace(w)+"%")
+	}
+	rows, err := p.pool.Query(ctx, `
+		SELECT uid, email, display_name FROM users
+		WHERE (display_name || ' ' || email) ILIKE ALL ($1::text[])
+		ORDER BY last_seen_at DESC, uid LIMIT $2`, patterns, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []User{}
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.UID, &u.Email, &u.DisplayName); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }
 
 const recordingCols = `id, trainee_id, session_id, kind, object, content_type, topic, uploaded_by, status, error,

@@ -111,6 +111,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/admin/coach", s.requireAdmin(s.adminCoachOverview))
 	mux.Handle("POST /v1/admin/coach/sessions", s.requireAdmin(s.adminAddCoachSession))
 	mux.Handle("POST /v1/admin/coach/trainees", s.requireAdmin(s.adminAddTrainee))
+	mux.Handle("GET /v1/admin/coach/users", s.requireAdmin(s.adminSearchUsers))
 	mux.Handle("PATCH /v1/admin/coach/trainees/{id}", s.requireAdmin(s.adminUpdateTrainee))
 	mux.Handle("DELETE /v1/admin/coach/trainees/{id}", s.requireAdmin(s.adminDeleteTrainee))
 	mux.Handle("GET /v1/admin/coach/trainees/{id}/recordings", s.requireAdmin(s.adminListTraineeRecordings))

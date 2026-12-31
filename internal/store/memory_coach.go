@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -214,6 +215,29 @@ func (m *Memory) FindUserByEmail(_ context.Context, email string) (User, error) 
 		}
 	}
 	return User{}, ErrNotFound
+}
+
+func (m *Memory) SearchUsers(_ context.Context, query string, limit int) ([]User, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	words := strings.Fields(strings.ToLower(query))
+	out := []User{}
+	for _, u := range m.users {
+		hay := strings.ToLower(u.DisplayName + " " + u.Email)
+		if !slices.ContainsFunc(words, func(w string) bool { return !strings.Contains(hay, w) }) {
+			out = append(out, User{UID: u.UID, Email: u.Email, DisplayName: u.DisplayName, LastSeenAt: u.LastSeenAt})
+		}
+	}
+	slices.SortFunc(out, func(a, b User) int {
+		if c := b.LastSeenAt.Compare(a.LastSeenAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.UID, b.UID)
+	})
+	for i := range out {
+		out[i].LastSeenAt = time.Time{}
+	}
+	return out[:min(len(out), limit)], nil
 }
 
 func (m *Memory) AddRecording(_ context.Context, r Recording) (Recording, error) {

@@ -51,6 +51,7 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | GET | `/v1/admin/coach` | admin | Training with a coach: sessions, attendees (with linked email, recording counts and upload window) and "Let my coach record me" requests |
 | POST | `/v1/admin/coach/sessions` | admin | `{"title","heldOn":"2027-01-10"}` |
 | POST | `/v1/admin/coach/trainees` | admin | `{"firstName","lastName","consent"}`: an attendee with no account yet |
+| GET | `/v1/admin/coach/users?q=` | admin | Accounts by any part of their name or email (20 at most), each with `traineeId` when they're already an attendee. Add one with `POST /v1/admin/coach/trainees` `{"uid"}` |
 | PATCH/DELETE | `/v1/admin/coach/trainees/{id}` | admin | Rename, set `consent`, or delete the attendee with every recording and file |
 | GET | `/v1/admin/coach/trainees/{id}/recordings` | admin | Their recordings, newest first |
 | POST | `/v1/admin/coach/trainees/{id}/invite` | admin | `{"url","expiresAt"}`: a link to `SITE_URL/training?invite=...` that joins the profile to whoever opens it and signs in. Works once, for 24 hours |
