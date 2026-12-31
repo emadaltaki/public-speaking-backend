@@ -199,7 +199,9 @@ type traineeRecording struct {
 	Status          string         `json:"status"` // processing, waiting (for the coach), shared, failed
 	DurationSeconds float64        `json:"durationSeconds"`
 	CreatedAt       time.Time      `json:"createdAt"`
+	SessionID       int64          `json:"sessionId,omitempty"`
 	SessionTitle    string         `json:"sessionTitle,omitempty"`
+	SessionDate     string         `json:"sessionDate,omitempty"` // YYYY-MM-DD
 	PlayURL         string         `json:"playUrl,omitempty"`
 	SharedAt        *time.Time     `json:"sharedAt,omitempty"`
 	Feedback        *coachFeedback `json:"feedback,omitempty"`
@@ -228,11 +230,12 @@ func scoreOf(r store.Recording) *scoreLine {
 	return line
 }
 
-func (s *Server) traineeView(r store.Recording, sessions map[int64]string, withPlay bool) traineeRecording {
+func (s *Server) traineeView(r store.Recording, sessions map[int64]store.CoachSession, withPlay bool) traineeRecording {
 	out := traineeRecording{ID: strconv.FormatInt(r.ID, 10), Kind: r.Kind, ContentType: r.ContentType, Topic: r.Topic,
 		DurationSeconds: r.DurationSeconds, CreatedAt: r.CreatedAt}
 	if r.SessionID != nil {
-		out.SessionTitle = sessions[*r.SessionID]
+		cs := sessions[*r.SessionID]
+		out.SessionID, out.SessionTitle, out.SessionDate = cs.ID, cs.Title, cs.HeldOn
 	}
 	switch r.Status {
 	case store.RecShared:
@@ -258,14 +261,14 @@ func (s *Server) traineeView(r store.Recording, sessions map[int64]string, withP
 	return out
 }
 
-func (s *Server) sessionTitles(ctx context.Context) map[int64]string {
-	out := map[int64]string{}
+func (s *Server) sessionsByID(ctx context.Context) map[int64]store.CoachSession {
+	out := map[int64]store.CoachSession{}
 	sessions, err := s.store.ListCoachSessions(ctx)
 	if err != nil {
 		s.log.Error("list coach sessions", "err", err)
 	}
 	for _, cs := range sessions {
-		out[cs.ID] = cs.Title
+		out[cs.ID] = cs
 	}
 	return out
 }
@@ -823,7 +826,7 @@ func (s *Server) finishUpload(w http.ResponseWriter, r *http.Request, rec store.
 		writeJSON(w, http.StatusOK, out)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionTitles(ctx), true))
+	writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionsByID(ctx), true))
 }
 
 // analyzeRecording transcribes the file from storage and has the coach AI
@@ -1051,14 +1054,14 @@ func (s *Server) coachMe(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "list recordings", err)
 		return
 	}
-	titles := s.sessionTitles(ctx)
+	sessions := s.sessionsByID(ctx)
 	views := []traineeRecording{}
 	progress := []scoreLine{}
 	for _, rec := range recs {
 		if rec.Status == store.RecUploading && time.Since(rec.CreatedAt) > 3*time.Hour {
 			continue // an upload that never finished
 		}
-		v := s.traineeView(rec, titles, false)
+		v := s.traineeView(rec, sessions, false)
 		views = append(views, v)
 		if v.Score != nil {
 			progress = append([]scoreLine{*v.Score}, progress...) // oldest first
@@ -1215,7 +1218,7 @@ func (s *Server) coachRecordingUploaded(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if rec.Status != store.RecUploading || rec.UploadedBy != "trainee" {
-		writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionTitles(r.Context()), true))
+		writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionsByID(r.Context()), true))
 		return
 	}
 	s.finishUpload(w, r, rec, in.DurationSeconds, false)
@@ -1226,5 +1229,5 @@ func (s *Server) coachGetRecording(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionTitles(r.Context()), true))
+	writeJSON(w, http.StatusOK, s.traineeView(rec, s.sessionsByID(r.Context()), true))
 }

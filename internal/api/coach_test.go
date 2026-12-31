@@ -154,7 +154,7 @@ func TestCoachFlow(t *testing.T) {
 	}
 	_, one := do(t, h, "GET", "/v1/coach/recordings/"+rid, "alice", nil)
 	fb := one["feedback"].(map[string]any)
-	if one["status"] != "shared" || one["coachNote"] != "Great first talk!" || len(fb["wentWell"].([]any)) != 1 || one["playUrl"] == "" || one["sessionTitle"] != "Toronto" {
+	if one["status"] != "shared" || one["coachNote"] != "Great first talk!" || len(fb["wentWell"].([]any)) != 1 || one["playUrl"] == "" || one["sessionTitle"] != "Toronto" || one["sessionDate"] != "2027-01-10" || num(one["sessionId"]) != num(sess["id"]) {
 		t.Fatalf("alice shared view: %v", one)
 	}
 	_, mine = do(t, h, "GET", "/v1/coach/me", "alice", nil)
