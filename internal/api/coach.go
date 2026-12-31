@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	_ "time/tzdata" // the server may not have time zones installed
 	"unicode/utf8"
 
 	"github.com/emadaltaki/public-speaking-backend/internal/speech"
@@ -86,15 +85,6 @@ func cleanFeedback(fb coachFeedback) coachFeedback {
 	return coachFeedback{WentWell: clean(fb.WentWell), WorkOn: clean(fb.WorkOn), NextStep: clip(strings.TrimSpace(fb.NextStep), 600)}
 }
 
-// coachZone is where the sessions are held, for what "today" means.
-var coachZone = func() *time.Location {
-	z, err := time.LoadLocation("America/Toronto")
-	if err != nil {
-		return time.UTC
-	}
-	return z
-}()
-
 func clip(s string, n int) string {
 	if utf8.RuneCountInString(s) > n {
 		return string([]rune(s)[:n])
@@ -136,10 +126,11 @@ type windowView struct {
 	Open        bool      `json:"open"`
 	ClosesAt    time.Time `json:"closesAt"`
 	UploadsLeft int       `json:"uploadsLeft"`
+	SessionID   int64     `json:"sessionId"` // where the recordings go, 0 for no session
 }
 
 func viewWindow(w store.UploadWindow, now time.Time) *windowView {
-	return &windowView{Open: now.Before(w.ClosesAt) && w.Used < w.MaxUploads, ClosesAt: w.ClosesAt, UploadsLeft: max(0, w.MaxUploads-w.Used)}
+	return &windowView{Open: now.Before(w.ClosesAt) && w.Used < w.MaxUploads, ClosesAt: w.ClosesAt, UploadsLeft: max(0, w.MaxUploads-w.Used), SessionID: w.SessionID}
 }
 
 type adminTrainee struct {
@@ -695,7 +686,8 @@ func (s *Server) adminUnlinkTrainee(w http.ResponseWriter, r *http.Request) {
 // That also unlocks their Training with a coach section.
 func (s *Server) adminOpenWindowByEmail(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Email string `json:"email"`
+		Email     string `json:"email"`
+		SessionID int64  `json:"sessionId"` // where the recordings go, 0 for no session
 	}
 	if !decodeJSON(w, r, &in) {
 		return
@@ -714,10 +706,11 @@ func (s *Server) adminOpenWindowByEmail(w http.ResponseWriter, r *http.Request) 
 		s.serverError(w, "trainee for window", err)
 		return
 	}
-	s.windowAction(w, r, t, "open")
+	s.windowAction(w, r, t, "open", in.SessionID)
 }
 
-// POST /v1/admin/coach/trainees/{id}/window {"action": open|extend|close}
+// POST /v1/admin/coach/trainees/{id}/window {"action": open|extend|close|session, "sessionId"}.
+// open and session say where the recordings go; 0 is no session.
 func (s *Server) adminWindow(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(r)
 	if !ok {
@@ -725,7 +718,8 @@ func (s *Server) adminWindow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Action string `json:"action"`
+		Action    string `json:"action"`
+		SessionID int64  `json:"sessionId"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
@@ -739,10 +733,10 @@ func (s *Server) adminWindow(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "get trainee", err)
 		return
 	}
-	s.windowAction(w, r, t, in.Action)
+	s.windowAction(w, r, t, in.Action, in.SessionID)
 }
 
-func (s *Server) windowAction(w http.ResponseWriter, r *http.Request, t store.Trainee, action string) {
+func (s *Server) windowAction(w http.ResponseWriter, r *http.Request, t store.Trainee, action string, sessionID int64) {
 	ctx := r.Context()
 	if t.UID == "" {
 		coachError(w, http.StatusConflict, "not_linked", "this attendee has no account yet: send them an invite link first")
@@ -758,10 +752,16 @@ func (s *Server) windowAction(w http.ResponseWriter, r *http.Request, t store.Tr
 	var win store.UploadWindow
 	switch action {
 	case "open":
-		win, err = s.store.OpenUploadWindow(ctx, t.ID, now.Add(uploadWindowLength), uploadWindowMax)
+		win, err = s.store.OpenUploadWindow(ctx, t.ID, now.Add(uploadWindowLength), uploadWindowMax, sessionID)
+	case "session":
+		if !hasOpen {
+			coachError(w, http.StatusConflict, "closed", "recording isn't open on their phone")
+			return
+		}
+		win, err = s.store.SetUploadWindowSession(ctx, cur.ID, sessionID)
 	case "extend":
 		if !hasOpen {
-			win, err = s.store.OpenUploadWindow(ctx, t.ID, now.Add(uploadWindowLength), uploadWindowMax)
+			win, err = s.store.OpenUploadWindow(ctx, t.ID, now.Add(uploadWindowLength), uploadWindowMax, sessionID)
 		} else {
 			win, err = s.store.SetUploadWindowClose(ctx, cur.ID, cur.ClosesAt.Add(uploadWindowLength))
 		}
@@ -772,12 +772,22 @@ func (s *Server) windowAction(w http.ResponseWriter, r *http.Request, t store.Tr
 		}
 		win, err = s.store.SetUploadWindowClose(ctx, cur.ID, now)
 	default:
-		writeError(w, http.StatusBadRequest, "action must be open, extend or close")
+		writeError(w, http.StatusBadRequest, "action must be open, extend, close or session")
+		return
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
 	if err != nil {
 		s.serverError(w, "upload window", err)
 		return
+	}
+	// Recording for a session means they came to it.
+	if (action == "open" || action == "session") && win.SessionID != 0 {
+		if err := s.store.AddAttendance(ctx, win.SessionID, t.ID); err != nil {
+			s.log.Error("add attendance", "err", err)
+		}
 	}
 	if action != "close" {
 		if err := s.store.DeleteCoachRequest(ctx, t.UID); err != nil {
@@ -872,20 +882,6 @@ func (s *Server) attend(ctx context.Context, rec store.Recording) {
 	if err := s.store.AddAttendance(ctx, *rec.SessionID, rec.TraineeID); err != nil {
 		s.log.Error("add attendance", "err", err)
 	}
-}
-
-// todaysSession is the session this attendee came to today, so what they send
-// from their own phone lands in it. 0 when there is none.
-func (s *Server) todaysSession(ctx context.Context, traineeID int64, now time.Time) int64 {
-	today := now.In(coachZone).Format("2006-01-02")
-	sessions := s.sessionsByID(ctx)
-	var id int64
-	for _, a := range s.attendanceOf(ctx, traineeID) {
-		if sessions[a.SessionID].HeldOn == today {
-			id = max(id, a.SessionID)
-		}
-	}
-	return id
 }
 
 // createRecording saves the row and returns it with a signed upload link.
@@ -1318,7 +1314,6 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	in.SessionID = 0
 	ext, ok := checkNewRecording(w, &in)
 	if !ok {
 		return
@@ -1355,7 +1350,7 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 		coachError(w, http.StatusForbidden, code, msg)
 		return
 	}
-	in.TraineeID, in.SessionID = t.ID, s.todaysSession(r.Context(), t.ID, time.Now())
+	in.TraineeID, in.SessionID = t.ID, win.SessionID
 	s.createRecording(w, r, in, ext, "trainee")
 }
 

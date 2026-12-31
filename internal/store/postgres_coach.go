@@ -321,21 +321,21 @@ func (p *Postgres) UseInvite(ctx context.Context, codeHash string, now time.Time
 	return traineeID, err
 }
 
-const windowCols = `id, trainee_id, opens_at, closes_at, max_uploads, used`
+const windowCols = `id, trainee_id, opens_at, closes_at, max_uploads, used, COALESCE(session_id, 0)`
 
 func scanWindow(row pgx.Row) (UploadWindow, error) {
 	var w UploadWindow
-	err := row.Scan(&w.ID, &w.TraineeID, &w.OpensAt, &w.ClosesAt, &w.MaxUploads, &w.Used)
+	err := row.Scan(&w.ID, &w.TraineeID, &w.OpensAt, &w.ClosesAt, &w.MaxUploads, &w.Used, &w.SessionID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return w, ErrNotFound
 	}
 	return w, err
 }
 
-func (p *Postgres) OpenUploadWindow(ctx context.Context, traineeID int64, closesAt time.Time, maxUploads int) (UploadWindow, error) {
+func (p *Postgres) OpenUploadWindow(ctx context.Context, traineeID int64, closesAt time.Time, maxUploads int, sessionID int64) (UploadWindow, error) {
 	w, err := scanWindow(p.pool.QueryRow(ctx, `
-		INSERT INTO upload_windows (trainee_id, closes_at, max_uploads) VALUES ($1, $2, $3) RETURNING `+windowCols,
-		traineeID, closesAt, maxUploads))
+		INSERT INTO upload_windows (trainee_id, closes_at, max_uploads, session_id) VALUES ($1, $2, $3, NULLIF($4::bigint, 0)) RETURNING `+windowCols,
+		traineeID, closesAt, maxUploads, sessionID))
 	var pgErr interface{ SQLState() string }
 	if errors.As(err, &pgErr) && pgErr.SQLState() == "23503" {
 		return UploadWindow{}, ErrNotFound
@@ -345,6 +345,15 @@ func (p *Postgres) OpenUploadWindow(ctx context.Context, traineeID int64, closes
 
 func (p *Postgres) CurrentUploadWindow(ctx context.Context, traineeID int64) (UploadWindow, error) {
 	return scanWindow(p.pool.QueryRow(ctx, `SELECT `+windowCols+` FROM upload_windows WHERE trainee_id = $1 ORDER BY id DESC LIMIT 1`, traineeID))
+}
+
+func (p *Postgres) SetUploadWindowSession(ctx context.Context, id, sessionID int64) (UploadWindow, error) {
+	w, err := scanWindow(p.pool.QueryRow(ctx, `UPDATE upload_windows SET session_id = NULLIF($2::bigint, 0) WHERE id = $1 RETURNING `+windowCols, id, sessionID))
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "23503" {
+		return UploadWindow{}, ErrNotFound
+	}
+	return w, err
 }
 
 func (p *Postgres) SetUploadWindowClose(ctx context.Context, id int64, closesAt time.Time) (UploadWindow, error) {

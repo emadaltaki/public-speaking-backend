@@ -138,16 +138,22 @@ func TestCoachStoreContract(t *testing.T) {
 			}
 
 			// Upload windows.
-			w, err := st.OpenUploadWindow(ctx, a.ID, time.Now().Add(time.Hour), 2)
-			if err != nil {
-				t.Fatal(err)
+			w, err := st.OpenUploadWindow(ctx, a.ID, time.Now().Add(time.Hour), 2, cs.ID)
+			if err != nil || w.SessionID != cs.ID {
+				t.Fatalf("window: %v %+v", err, w)
+			}
+			if _, err := st.SetUploadWindowSession(ctx, w.ID, 999999999); err != ErrNotFound {
+				t.Fatalf("window to unknown session: %v", err)
+			}
+			if w, err = st.SetUploadWindowSession(ctx, w.ID, 0); err != nil || w.SessionID != 0 {
+				t.Fatalf("window to no session: %v %+v", err, w)
 			}
 			for i, want := range []bool{true, true, false} {
 				if ok, err := st.TakeUploadSlot(ctx, w.ID, time.Now()); err != nil || ok != want {
 					t.Fatalf("slot %d: %v %v", i, err, ok)
 				}
 			}
-			w2, _ := st.OpenUploadWindow(ctx, a.ID, time.Now().Add(time.Hour), 3)
+			w2, _ := st.OpenUploadWindow(ctx, a.ID, time.Now().Add(time.Hour), 3, 0)
 			if cur, err := st.CurrentUploadWindow(ctx, a.ID); err != nil || cur.ID != w2.ID || cur.Used != 0 {
 				t.Fatalf("current window: %v %+v", err, cur)
 			}

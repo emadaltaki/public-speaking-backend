@@ -98,6 +98,7 @@ type UploadWindow struct {
 	ClosesAt   time.Time `json:"closesAt"`
 	MaxUploads int       `json:"maxUploads"`
 	Used       int       `json:"used"`
+	SessionID  int64     `json:"sessionId"` // where the recordings go, 0 for no session
 }
 
 // CoachRequest is a signed-in person asking the coach for an upload window.
@@ -151,10 +152,12 @@ type CoachStore interface {
 	// ErrNotFound, ErrExpired or ErrUsed when the code can't be used.
 	UseInvite(ctx context.Context, codeHash string, now time.Time) (int64, error)
 
-	// OpenUploadWindow replaces the trainee's window with a new one.
-	OpenUploadWindow(ctx context.Context, traineeID int64, closesAt time.Time, maxUploads int) (UploadWindow, error)
+	// OpenUploadWindow replaces the trainee's window with a new one. An unknown
+	// trainee or session is ErrNotFound.
+	OpenUploadWindow(ctx context.Context, traineeID int64, closesAt time.Time, maxUploads int, sessionID int64) (UploadWindow, error)
 	// CurrentUploadWindow returns the trainee's latest window (open or not).
 	CurrentUploadWindow(ctx context.Context, traineeID int64) (UploadWindow, error)
+	SetUploadWindowSession(ctx context.Context, id, sessionID int64) (UploadWindow, error)
 	SetUploadWindowClose(ctx context.Context, id int64, closesAt time.Time) (UploadWindow, error)
 	// TakeUploadSlot counts one upload against an open window. It returns
 	// false when the window has closed or is full.

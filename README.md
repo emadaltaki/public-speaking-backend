@@ -58,8 +58,8 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | GET | `/v1/admin/coach/trainees/{id}/recordings` | admin | Their recordings, newest first |
 | POST | `/v1/admin/coach/trainees/{id}/invite` | admin | `{"url","expiresAt"}`: a link to `SITE_URL/training?invite=...` that joins the profile to whoever opens it and signs in. Works once, for 24 hours |
 | POST | `/v1/admin/coach/trainees/{id}/unlink` | admin | Detach the profile from its account (wrong person used the link) |
-| POST | `/v1/admin/coach/trainees/{id}/window` | admin | `{"action":"open"|"extend"|"close"}`: 1-hour upload window (3 recordings) for a linked attendee |
-| POST | `/v1/admin/coach/windows` | admin | `{"email"}`: opens a window for that account, making its attendee profile if needed (which unlocks their section). 404 `no_account` if nobody has signed up with it |
+| POST | `/v1/admin/coach/trainees/{id}/window` | admin | `{"action":"open"|"extend"|"close"|"session","sessionId"}`: 1-hour upload window (3 recordings) for a linked attendee |
+| POST | `/v1/admin/coach/windows` | admin | `{"email","sessionId"}`: opens a window for that account, making its attendee profile if needed (which unlocks their section). 404 `no_account` if nobody has signed up with it |
 | POST | `/v1/admin/coach/recordings` | admin | `{"traineeId","sessionId","kind":"video"|"audio","contentType","size","durationSeconds","topic"}`. Returns the recording and `upload: {url, method: "PUT", headers}`: a signed Cloud Storage link the browser uploads the file to |
 | POST | `/v1/admin/coach/recordings/{id}/uploaded` | admin | `{"durationSeconds"}` after the upload. Transcribes the file from storage, scores the voice and saves a bullet-point draft (`status` becomes `review`, or `failed` with `error`). `.../analyze` runs it again |
 | GET/PATCH/DELETE | `/v1/admin/coach/recordings/{id}` | admin | Full recording with `ai`, `feedback`, `playUrl`. PATCH `{"feedback":{"wentWell":[],"workOn":[],"nextStep"},"coachNote","coachScore":1-10 (0 clears),"sessionId","shared":true}` |

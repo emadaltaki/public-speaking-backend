@@ -397,13 +397,13 @@ func (m *Memory) UseInvite(_ context.Context, codeHash string, now time.Time) (i
 	return inv.traineeID, nil
 }
 
-func (m *Memory) OpenUploadWindow(_ context.Context, traineeID int64, closesAt time.Time, maxUploads int) (UploadWindow, error) {
+func (m *Memory) OpenUploadWindow(_ context.Context, traineeID int64, closesAt time.Time, maxUploads int, sessionID int64) (UploadWindow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.traineeIndex(traineeID) < 0 {
+	if m.traineeIndex(traineeID) < 0 || !m.hasSession(sessionID) {
 		return UploadWindow{}, ErrNotFound
 	}
-	w := UploadWindow{ID: m.id(), TraineeID: traineeID, OpensAt: time.Now().UTC(), ClosesAt: closesAt, MaxUploads: maxUploads}
+	w := UploadWindow{ID: m.id(), TraineeID: traineeID, OpensAt: time.Now().UTC(), ClosesAt: closesAt, MaxUploads: maxUploads, SessionID: sessionID}
 	m.windows = append(m.windows, w)
 	return w, nil
 }
@@ -413,6 +413,23 @@ func (m *Memory) CurrentUploadWindow(_ context.Context, traineeID int64) (Upload
 	defer m.mu.Unlock()
 	for i := len(m.windows) - 1; i >= 0; i-- {
 		if m.windows[i].TraineeID == traineeID {
+			return m.windows[i], nil
+		}
+	}
+	return UploadWindow{}, ErrNotFound
+}
+
+// hasSession says whether the session exists; 0, no session, is fine too.
+func (m *Memory) hasSession(id int64) bool {
+	return id == 0 || slices.ContainsFunc(m.coachSessions, func(s CoachSession) bool { return s.ID == id })
+}
+
+func (m *Memory) SetUploadWindowSession(_ context.Context, id, sessionID int64) (UploadWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.windows {
+		if m.windows[i].ID == id && m.hasSession(sessionID) {
+			m.windows[i].SessionID = sessionID
 			return m.windows[i], nil
 		}
 	}

@@ -131,7 +131,7 @@ func TestCoachFlow(t *testing.T) {
 	if rec, body := do(t, h, "DELETE", "/v1/admin/coach/sessions/"+sid+"/attendees/"+itoa(tid), "coach", nil); rec.Code != 409 || body["code"] != "has_talks" {
 		t.Fatalf("remove with talks: %d %v", rec.Code, body)
 	}
-	_, today := do(t, h, "POST", "/v1/admin/coach/sessions", "coach", map[string]any{"title": "Today", "heldOn": time.Now().In(coachZone).Format("2006-01-02")})
+	_, today := do(t, h, "POST", "/v1/admin/coach/sessions", "coach", map[string]any{"title": "Today", "heldOn": "2027-01-17"})
 	todayPath := "/v1/admin/coach/sessions/" + itoa(int64(num(today["id"]))) + "/attendees"
 	if rec, _ := do(t, h, "POST", todayPath, "alice", map[string]any{"traineeId": tid}); rec.Code != 403 {
 		t.Fatalf("non-admin adding: %d", rec.Code)
@@ -219,7 +219,10 @@ func TestCoachFlow(t *testing.T) {
 	if reqs := ov["requests"].([]any); len(reqs) != 1 || reqs[0].(map[string]any)["email"] != "alice@example.com" {
 		t.Fatalf("requests: %v", ov["requests"])
 	}
-	rec, win := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "ALICE@example.com"})
+	if rec, _ := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "alice@example.com", "sessionId": 999}); rec.Code != 404 {
+		t.Fatalf("window for an unknown session: %d", rec.Code)
+	}
+	rec, win := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "ALICE@example.com", "sessionId": num(sess["id"])})
 	if rec.Code != 200 || win["window"].(map[string]any)["open"] != true {
 		t.Fatalf("open window: %d %v", rec.Code, win)
 	}
@@ -227,6 +230,14 @@ func TestCoachFlow(t *testing.T) {
 	if len(ov["requests"].([]any)) != 0 || len(ov["trainees"].([]any)) != 1 {
 		t.Fatalf("after window: %v", ov)
 	}
+	// The coach picks another session while it's open; an attendee can't.
+	if num(win["window"].(map[string]any)["sessionId"]) != num(sess["id"]) {
+		t.Fatalf("window session: %v", win)
+	}
+	if rec, body := do(t, h, "POST", path+"/window", "coach", map[string]any{"action": "session", "sessionId": num(today["id"])}); rec.Code != 200 || num(body["window"].(map[string]any)["sessionId"]) != num(today["id"]) {
+		t.Fatalf("move window: %d %v", rec.Code, body)
+	}
+	self["sessionId"] = num(sess["id"])
 	for i := 0; i < 3; i++ {
 		if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", self); rec.Code != 201 || num(body["recording"].(map[string]any)["sessionId"]) != num(today["id"]) {
 			t.Fatalf("self upload %d: %d %v", i, rec.Code, body)
