@@ -110,14 +110,6 @@ func (m *Memory) UpdateTrainee(_ context.Context, id int64, upd TraineeUpdate) (
 	if upd.LastName != nil {
 		t.LastName = *upd.LastName
 	}
-	if upd.Consent != nil {
-		if !*upd.Consent {
-			t.ConsentAt = nil
-		} else if t.ConsentAt == nil {
-			now := time.Now().UTC()
-			t.ConsentAt = &now
-		}
-	}
 	return *t, nil
 }
 
@@ -170,7 +162,7 @@ func (m *Memory) LinkTrainee(_ context.Context, id int64, uid string) (Trainee, 
 	if t.UID != "" {
 		return Trainee{}, ErrConflict
 	}
-	for j, other := range m.trainees {
+	for _, other := range m.trainees {
 		if other.UID == uid {
 			// The account already has a profile: move this one's recordings
 			// there and drop this one.
@@ -178,9 +170,6 @@ func (m *Memory) LinkTrainee(_ context.Context, id int64, uid string) (Trainee, 
 				if m.recordings[k].TraineeID == id {
 					m.recordings[k].TraineeID = other.ID
 				}
-			}
-			if other.ConsentAt == nil && t.ConsentAt != nil {
-				m.trainees[j].ConsentAt = t.ConsentAt
 			}
 			m.trainees = append(m.trainees[:i], m.trainees[i+1:]...)
 			m.dropTraineeData(id)

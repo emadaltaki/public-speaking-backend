@@ -86,12 +86,7 @@ func TestCoachFlow(t *testing.T) {
 	tid := int64(num(tr["id"]))
 	path := "/v1/admin/coach/trainees/" + itoa(tid)
 
-	// No recording before consent.
 	newRec := map[string]any{"traineeId": tid, "sessionId": num(sess["id"]), "kind": "audio", "contentType": "audio/webm;codecs=opus", "size": 300000, "durationSeconds": 50}
-	if rec, body := do(t, h, "POST", "/v1/admin/coach/recordings", "coach", newRec); rec.Code != 409 || body["code"] != "consent" {
-		t.Fatalf("no consent: %d %v", rec.Code, body)
-	}
-	do(t, h, "PATCH", path, "coach", map[string]any{"consent": true})
 	rec, created := do(t, h, "POST", "/v1/admin/coach/recordings", "coach", newRec)
 	if rec.Code != 201 {
 		t.Fatalf("new recording: %d %v", rec.Code, created)
@@ -274,9 +269,8 @@ func TestCoachInviteMergesIntoExistingProfile(t *testing.T) {
 	h, st, _, _ := newCoachServer(t)
 	ctx := context.Background()
 	do(t, h, "GET", "/v1/me", "alice", nil)
-	now := time.Now()
 	linked, _ := st.AddTrainee(ctx, store.Trainee{FirstName: "Alice", UID: "alice"})
-	other, _ := st.AddTrainee(ctx, store.Trainee{FirstName: "Alicia", ConsentAt: &now})
+	other, _ := st.AddTrainee(ctx, store.Trainee{FirstName: "Alicia"})
 	r, _ := st.AddRecording(ctx, store.Recording{TraineeID: other.ID, Kind: "audio", Object: "x", ContentType: "audio/webm", UploadedBy: "coach", Status: store.RecReview})
 	_, inv := do(t, h, "POST", "/v1/admin/coach/trainees/"+itoa(other.ID)+"/invite", "coach", nil)
 	code := strings.SplitN(inv["url"].(string), "invite=", 2)[1]

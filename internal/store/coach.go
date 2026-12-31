@@ -29,7 +29,6 @@ type Trainee struct {
 	FirstName string     `json:"firstName"`
 	LastName  string     `json:"lastName"`
 	UID       string     `json:"-"`
-	ConsentAt *time.Time `json:"consentAt"`
 	LinkedAt  *time.Time `json:"linkedAt"`
 	CreatedAt time.Time  `json:"createdAt"`
 }
@@ -38,7 +37,6 @@ type Trainee struct {
 type TraineeUpdate struct {
 	FirstName *string
 	LastName  *string
-	Consent   *bool
 }
 
 // Recording statuses.

@@ -37,12 +37,13 @@ func TestCoachStoreContract(t *testing.T) {
 				t.Fatalf("session: %v %+v", err, cs)
 			}
 			a, err := st.AddTrainee(ctx, Trainee{FirstName: "Pat", LastName: "Doe"})
-			if err != nil || a.UID != "" || a.ConsentAt != nil {
+			if err != nil || a.UID != "" {
 				t.Fatalf("trainee: %v %+v", err, a)
 			}
 			yes := true
-			if a, err = st.UpdateTrainee(ctx, a.ID, TraineeUpdate{Consent: &yes}); err != nil || a.ConsentAt == nil {
-				t.Fatalf("consent: %v %+v", err, a)
+			last := "Dow"
+			if a, err = st.UpdateTrainee(ctx, a.ID, TraineeUpdate{LastName: &last}); err != nil || a.FirstName != "Pat" || a.LastName != "Dow" {
+				t.Fatalf("rename: %v %+v", err, a)
 			}
 			sid := cs.ID
 			r, err := st.AddRecording(ctx, Recording{TraineeID: a.ID, SessionID: &sid, Kind: "video", Object: "coach/x.mp4",

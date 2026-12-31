@@ -38,11 +38,11 @@ func (p *Postgres) ListCoachSessions(ctx context.Context) ([]CoachSession, error
 	return out, rows.Err()
 }
 
-const traineeCols = `id, first_name, last_name, COALESCE(uid, ''), consent_at, linked_at, created_at`
+const traineeCols = `id, first_name, last_name, COALESCE(uid, ''), linked_at, created_at`
 
 func scanTrainee(row pgx.Row) (Trainee, error) {
 	var t Trainee
-	err := row.Scan(&t.ID, &t.FirstName, &t.LastName, &t.UID, &t.ConsentAt, &t.LinkedAt, &t.CreatedAt)
+	err := row.Scan(&t.ID, &t.FirstName, &t.LastName, &t.UID, &t.LinkedAt, &t.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -56,9 +56,9 @@ func isUniqueViolation(err error) bool {
 
 func (p *Postgres) AddTrainee(ctx context.Context, t Trainee) (Trainee, error) {
 	out, err := scanTrainee(p.pool.QueryRow(ctx, `
-		INSERT INTO trainees (first_name, last_name, uid, consent_at, linked_at)
-		VALUES ($1, $2, NULLIF($3, ''), $4, CASE WHEN $3 = '' THEN NULL ELSE now() END)
-		RETURNING `+traineeCols, t.FirstName, t.LastName, t.UID, t.ConsentAt))
+		INSERT INTO trainees (first_name, last_name, uid, linked_at)
+		VALUES ($1, $2, NULLIF($3, ''), CASE WHEN $3 = '' THEN NULL ELSE now() END)
+		RETURNING `+traineeCols, t.FirstName, t.LastName, t.UID))
 	if isUniqueViolation(err) {
 		return Trainee{}, ErrConflict
 	}
@@ -97,12 +97,9 @@ func (p *Postgres) UpdateTrainee(ctx context.Context, id int64, upd TraineeUpdat
 	return scanTrainee(p.pool.QueryRow(ctx, `
 		UPDATE trainees SET
 			first_name = COALESCE($2, first_name),
-			last_name = COALESCE($3, last_name),
-			consent_at = CASE WHEN $4::boolean IS NULL THEN consent_at
-			                  WHEN $4 THEN COALESCE(consent_at, now())
-			                  ELSE NULL END
+			last_name = COALESCE($3, last_name)
 		WHERE id = $1
-		RETURNING `+traineeCols, id, upd.FirstName, upd.LastName, upd.Consent))
+		RETURNING `+traineeCols, id, upd.FirstName, upd.LastName))
 }
 
 func (p *Postgres) DeleteTrainee(ctx context.Context, id int64) error {
@@ -144,9 +141,8 @@ func (p *Postgres) LinkTrainee(ctx context.Context, id int64, uid string) (Train
 		if _, err := tx.Exec(ctx, `DELETE FROM trainees WHERE id = $1`, id); err != nil {
 			return err
 		}
-		out, err = scanTrainee(tx.QueryRow(ctx, `
-			UPDATE trainees SET consent_at = COALESCE(consent_at, $2) WHERE id = $1 RETURNING `+traineeCols, other.ID, t.ConsentAt))
-		return err
+		out = other
+		return nil
 	})
 	return out, err
 }

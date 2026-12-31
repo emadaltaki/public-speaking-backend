@@ -50,15 +50,15 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | PATCH | `/v1/admin/bookings/{id}` | admin | Set `status` to `new`, `contacted`, `scheduled` or `closed` |
 | GET | `/v1/admin/coach` | admin | Training with a coach: sessions, attendees (with linked email, recording counts and upload window) and "Let my coach record me" requests |
 | POST | `/v1/admin/coach/sessions` | admin | `{"title","heldOn":"2027-01-10"}` |
-| POST | `/v1/admin/coach/trainees` | admin | `{"firstName","lastName","consent"}`: an attendee with no account yet |
+| POST | `/v1/admin/coach/trainees` | admin | `{"firstName","lastName"}`: an attendee with no account yet |
 | GET | `/v1/admin/coach/users?q=` | admin | Accounts by any part of their name or email (20 at most), each with `traineeId` when they're already an attendee. Add one with `POST /v1/admin/coach/trainees` `{"uid"}` |
-| PATCH/DELETE | `/v1/admin/coach/trainees/{id}` | admin | Rename, set `consent`, or delete the attendee with every recording and file |
+| PATCH/DELETE | `/v1/admin/coach/trainees/{id}` | admin | Rename or delete the attendee with every recording and file |
 | GET | `/v1/admin/coach/trainees/{id}/recordings` | admin | Their recordings, newest first |
 | POST | `/v1/admin/coach/trainees/{id}/invite` | admin | `{"url","expiresAt"}`: a link to `SITE_URL/training?invite=...` that joins the profile to whoever opens it and signs in. Works once, for 24 hours |
 | POST | `/v1/admin/coach/trainees/{id}/unlink` | admin | Detach the profile from its account (wrong person used the link) |
 | POST | `/v1/admin/coach/trainees/{id}/window` | admin | `{"action":"open"|"extend"|"close"}`: 1-hour upload window (3 recordings) for a linked attendee |
 | POST | `/v1/admin/coach/windows` | admin | `{"email"}`: opens a window for that account, making its attendee profile if needed (which unlocks their section). 404 `no_account` if nobody has signed up with it |
-| POST | `/v1/admin/coach/recordings` | admin | `{"traineeId","sessionId","kind":"video"|"audio","contentType","size","durationSeconds","topic"}`. Needs consent (409 `consent`). Returns the recording and `upload: {url, method: "PUT", headers}`: a signed Cloud Storage link the browser uploads the file to |
+| POST | `/v1/admin/coach/recordings` | admin | `{"traineeId","sessionId","kind":"video"|"audio","contentType","size","durationSeconds","topic"}`. Returns the recording and `upload: {url, method: "PUT", headers}`: a signed Cloud Storage link the browser uploads the file to |
 | POST | `/v1/admin/coach/recordings/{id}/uploaded` | admin | `{"durationSeconds"}` after the upload. Transcribes the file from storage, scores the voice and saves a bullet-point draft (`status` becomes `review`, or `failed` with `error`). `.../analyze` runs it again |
 | GET/PATCH/DELETE | `/v1/admin/coach/recordings/{id}` | admin | Full recording with `ai`, `feedback`, `playUrl`. PATCH `{"feedback":{"wentWell":[],"workOn":[],"nextStep"},"coachNote","sessionId","shared":true}` |
 | GET | `/v1/coach/me` | user | `linked` (section unlocked), `window`, `requested`, their `recordings` (feedback only once shared) and `progress` (scores of shared ones, oldest first) |

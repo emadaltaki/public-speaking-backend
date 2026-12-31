@@ -333,7 +333,6 @@ func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		FirstName string `json:"firstName"`
 		LastName  string `json:"lastName"`
-		Consent   bool   `json:"consent"`
 		UID       string `json:"uid"` // someone with an account, from the user search
 	}
 	if !decodeJSON(w, r, &in) {
@@ -366,10 +365,6 @@ func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 	if t.FirstName == "" {
 		writeError(w, http.StatusBadRequest, "firstName is required")
 		return
-	}
-	if in.Consent {
-		now := time.Now().UTC()
-		t.ConsentAt = &now
 	}
 	t, err := s.store.AddTrainee(r.Context(), t)
 	if err != nil {
@@ -441,7 +436,6 @@ func (s *Server) adminUpdateTrainee(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		FirstName *string `json:"firstName"`
 		LastName  *string `json:"lastName"`
-		Consent   *bool   `json:"consent"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
@@ -455,7 +449,7 @@ func (s *Server) adminUpdateTrainee(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "firstName can't be empty")
 		return
 	}
-	t, err := s.store.UpdateTrainee(r.Context(), id, store.TraineeUpdate{FirstName: in.FirstName, LastName: in.LastName, Consent: in.Consent})
+	t, err := s.store.UpdateTrainee(r.Context(), id, store.TraineeUpdate{FirstName: in.FirstName, LastName: in.LastName})
 	if errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "attendee not found")
 		return
@@ -765,17 +759,11 @@ func (s *Server) adminNewRecording(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t, err := s.store.GetTrainee(r.Context(), in.TraineeID)
-	if errors.Is(err, store.ErrNotFound) {
+	if _, err := s.store.GetTrainee(r.Context(), in.TraineeID); errors.Is(err, store.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "attendee not found")
 		return
-	}
-	if err != nil {
+	} else if err != nil {
 		s.serverError(w, "get trainee", err)
-		return
-	}
-	if t.ConsentAt == nil {
-		coachError(w, http.StatusConflict, "consent", "tick \"Agreed to be recorded\" for this attendee first")
 		return
 	}
 	s.createRecording(w, r, in, ext, "coach")
@@ -1181,12 +1169,6 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 		}
 		coachError(w, http.StatusForbidden, code, msg)
 		return
-	}
-	if t.ConsentAt == nil {
-		yes := true // recording themselves on their own phone is their agreement
-		if _, err := s.store.UpdateTrainee(r.Context(), t.ID, store.TraineeUpdate{Consent: &yes}); err != nil {
-			s.log.Error("coach: self consent", "err", err)
-		}
 	}
 	in.TraineeID = t.ID
 	s.createRecording(w, r, in, ext, "trainee")
