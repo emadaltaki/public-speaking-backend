@@ -111,6 +111,14 @@ func TestCoachFlow(t *testing.T) {
 		t.Fatalf("draft: %v", draft)
 	}
 
+	// The attendee page has the talk, its numbers and a link to play it together.
+	_, page := do(t, h, "GET", path+"/recordings", "coach", nil)
+	first := page["recordings"].([]any)[0].(map[string]any)
+	score, _ := first["score"].(map[string]any)
+	if first["playUrl"] == nil || first["ai"] != nil || score == nil || num(score["durationSeconds"]) != 50 || first["feedback"] == nil {
+		t.Fatalf("attendee page: %v", first)
+	}
+
 	// An invite joins the profile to Alice's account; the link works once.
 	rec, inv := do(t, h, "POST", path+"/invite", "coach", nil)
 	if rec.Code != 200 || !strings.HasPrefix(inv["url"].(string), "https://speakunshaken.com/training?invite=") {

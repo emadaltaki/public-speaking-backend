@@ -172,6 +172,8 @@ type adminRecording struct {
 	store.Recording
 	TraineeName string `json:"traineeName"`
 	PlayURL     string `json:"playUrl,omitempty"`
+	// Score is the AI's numbers, for the attendee page's progress.
+	Score *scoreLine `json:"score,omitempty"`
 }
 
 // scoreLine is one recording's numbers for the progress view.
@@ -183,6 +185,8 @@ type scoreLine struct {
 	WordsPerMinute int           `json:"wordsPerMinute"`
 	FillerCount    int           `json:"fillerCount"`
 	LongPauses     int           `json:"longPauses"`
+	// Talks differ in length, so filler words are compared per minute.
+	DurationSeconds float64 `json:"durationSeconds"`
 }
 
 // traineeRecording is what an attendee sees. Feedback appears only once the
@@ -216,7 +220,8 @@ func scoreOf(r store.Recording) *scoreLine {
 	if !ok {
 		return nil
 	}
-	line := &scoreLine{ID: strconv.FormatInt(r.ID, 10), At: r.CreatedAt, Overall: ai.Overall, Scores: ai.Scores}
+	line := &scoreLine{ID: strconv.FormatInt(r.ID, 10), At: r.CreatedAt, Overall: ai.Overall, Scores: ai.Scores,
+		DurationSeconds: r.DurationSeconds}
 	if ai.Metrics != nil {
 		line.WordsPerMinute, line.FillerCount, line.LongPauses = ai.Metrics.WordsPerMinute, ai.Metrics.FillerCount, ai.Metrics.LongPauses
 	}
@@ -595,8 +600,14 @@ func (s *Server) adminListTraineeRecordings(w http.ResponseWriter, r *http.Reque
 	}
 	out := make([]adminRecording, 0, len(recs))
 	for _, rec := range recs {
-		rec.AI = nil // the list stays small; one recording has it all
-		out = append(out, adminRecording{Recording: rec, TraineeName: strings.TrimSpace(t.FirstName + " " + t.LastName)})
+		v := adminRecording{Recording: rec, TraineeName: strings.TrimSpace(t.FirstName + " " + t.LastName), Score: scoreOf(rec)}
+		v.AI = nil // the list stays small; one recording has it all
+		if s.cfg.Media != nil && rec.Status != store.RecUploading {
+			if u, err := s.cfg.Media.ReadURL(rec.Object, playLinkTTL); err == nil {
+				v.PlayURL = u
+			}
+		}
+		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"trainee": s.adminTraineeView(r.Context(), t, recs), "recordings": out})
 }
