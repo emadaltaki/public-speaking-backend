@@ -22,6 +22,12 @@ type CoachSession struct {
 	CreatedAt time.Time `json:"createdAt"`
 }
 
+// Attendance is one person at one session.
+type Attendance struct {
+	SessionID int64
+	TraineeID int64
+}
+
 // Trainee is someone who attended a coach session. UID is empty until the
 // profile is joined to an account.
 type Trainee struct {
@@ -106,6 +112,12 @@ type CoachRequest struct {
 type CoachStore interface {
 	AddCoachSession(ctx context.Context, title, heldOn string) (CoachSession, error)
 	ListCoachSessions(ctx context.Context) ([]CoachSession, error)
+	// AddAttendance is fine to repeat. An unknown session or trainee is
+	// ErrNotFound.
+	AddAttendance(ctx context.Context, sessionID, traineeID int64) error
+	RemoveAttendance(ctx context.Context, sessionID, traineeID int64) error
+	// ListAttendance returns one trainee's sessions, or everyone's with 0.
+	ListAttendance(ctx context.Context, traineeID int64) ([]Attendance, error)
 
 	AddTrainee(ctx context.Context, t Trainee) (Trainee, error)
 	ListTrainees(ctx context.Context) ([]Trainee, error)

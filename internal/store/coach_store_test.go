@@ -73,6 +73,25 @@ func TestCoachStoreContract(t *testing.T) {
 				t.Fatalf("clear rating: %v %+v", err, r)
 			}
 
+			// Who came is kept once per person, and can be undone.
+			for range 2 {
+				if err := st.AddAttendance(ctx, cs.ID, a.ID); err != nil {
+					t.Fatalf("attend: %v", err)
+				}
+			}
+			if err := st.AddAttendance(ctx, 999999999, a.ID); err != ErrNotFound {
+				t.Fatalf("attend unknown session: %v", err)
+			}
+			if at, err := st.ListAttendance(ctx, a.ID); err != nil || len(at) != 1 || at[0] != (Attendance{cs.ID, a.ID}) {
+				t.Fatalf("attendance: %v %+v", err, at)
+			}
+			if err := st.RemoveAttendance(ctx, cs.ID, a.ID); err != nil {
+				t.Fatal(err)
+			}
+			if at, err := st.ListAttendance(ctx, a.ID); err != nil || len(at) != 0 {
+				t.Fatalf("attendance after removing: %v %+v", err, at)
+			}
+
 			// Invites work once, until they expire.
 			if err := st.AddInvite(ctx, uid+"-code", a.ID, time.Now().Add(time.Hour)); err != nil {
 				t.Fatal(err)
@@ -100,12 +119,16 @@ func TestCoachStoreContract(t *testing.T) {
 			}
 			b, _ := st.AddTrainee(ctx, Trainee{FirstName: "Patty"})
 			rb, _ := st.AddRecording(ctx, Recording{TraineeID: b.ID, Kind: "audio", Object: "z", ContentType: "audio/webm", UploadedBy: "coach", Status: RecReview})
+			_ = st.AddAttendance(ctx, cs.ID, b.ID)
 			merged, err := st.LinkTrainee(ctx, b.ID, uid)
 			if err != nil || merged.ID != a.ID {
 				t.Fatalf("merge: %v %+v", err, merged)
 			}
 			if got, _ := st.GetRecording(ctx, rb.ID); got.TraineeID != a.ID {
 				t.Fatalf("merged recording on %d", got.TraineeID)
+			}
+			if at, _ := st.ListAttendance(ctx, a.ID); len(at) != 1 || at[0].SessionID != cs.ID {
+				t.Fatalf("merged attendance: %+v", at)
 			}
 			if _, err := st.GetTrainee(ctx, b.ID); err != ErrNotFound {
 				t.Fatalf("merged profile: %v", err)

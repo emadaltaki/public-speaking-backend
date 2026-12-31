@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // the server may not have time zones installed
 	"unicode/utf8"
 
 	"github.com/emadaltaki/public-speaking-backend/internal/speech"
@@ -85,6 +86,15 @@ func cleanFeedback(fb coachFeedback) coachFeedback {
 	return coachFeedback{WentWell: clean(fb.WentWell), WorkOn: clean(fb.WorkOn), NextStep: clip(strings.TrimSpace(fb.NextStep), 600)}
 }
 
+// coachZone is where the sessions are held, for what "today" means.
+var coachZone = func() *time.Location {
+	z, err := time.LoadLocation("America/Toronto")
+	if err != nil {
+		return time.UTC
+	}
+	return z
+}()
+
 func clip(s string, n int) string {
 	if utf8.RuneCountInString(s) > n {
 		return string([]rune(s)[:n])
@@ -140,10 +150,42 @@ type adminTrainee struct {
 	ToReview        int         `json:"toReview"`
 	LastRecordingAt *time.Time  `json:"lastRecordingAt"`
 	Window          *windowView `json:"window"`
+	// Sessions they came to, with or without a talk.
+	Sessions []attendedSession `json:"sessions"`
 }
 
-func (s *Server) adminTraineeView(ctx context.Context, t store.Trainee, recs []store.Recording) adminTrainee {
-	out := adminTrainee{Trainee: t, Linked: t.UID != ""}
+type attendedSession struct {
+	ID       int64 `json:"id"`
+	Talks    int   `json:"talks"`
+	ToReview int   `json:"toReview"`
+}
+
+// attendanceOf is one attendee's sessions. A failure only leaves out the
+// sessions where they have no talk.
+func (s *Server) attendanceOf(ctx context.Context, traineeID int64) []store.Attendance {
+	att, err := s.store.ListAttendance(ctx, traineeID)
+	if err != nil {
+		s.log.Error("list attendance", "err", err)
+	}
+	return att
+}
+
+func (s *Server) adminTraineeView(ctx context.Context, t store.Trainee, recs []store.Recording, att []store.Attendance) adminTrainee {
+	out := adminTrainee{Trainee: t, Linked: t.UID != "", Sessions: []attendedSession{}}
+	attended := func(id int64) *attendedSession {
+		for i := range out.Sessions {
+			if out.Sessions[i].ID == id {
+				return &out.Sessions[i]
+			}
+		}
+		out.Sessions = append(out.Sessions, attendedSession{ID: id})
+		return &out.Sessions[len(out.Sessions)-1]
+	}
+	for _, a := range att {
+		if a.TraineeID == t.ID {
+			attended(a.SessionID)
+		}
+	}
 	if t.UID != "" {
 		if u, err := s.store.GetUser(ctx, t.UID); err == nil {
 			out.Email = u.Email
@@ -159,6 +201,13 @@ func (s *Server) adminTraineeView(ctx context.Context, t store.Trainee, recs []s
 		out.Recordings++
 		if r.Status == store.RecReview {
 			out.ToReview++
+		}
+		if r.SessionID != nil {
+			as := attended(*r.SessionID)
+			as.Talks++
+			if r.Status == store.RecReview {
+				as.ToReview++
+			}
 		}
 		if out.LastRecordingAt == nil || r.CreatedAt.After(*out.LastRecordingAt) {
 			at := r.CreatedAt
@@ -299,9 +348,14 @@ func (s *Server) adminCoachOverview(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "list coach requests", err)
 		return
 	}
+	att, err := s.store.ListAttendance(ctx, 0)
+	if err != nil {
+		s.serverError(w, "list attendance", err)
+		return
+	}
 	views := make([]adminTrainee, 0, len(trainees))
 	for _, t := range trainees {
-		views = append(views, s.adminTraineeView(ctx, t, recs))
+		views = append(views, s.adminTraineeView(ctx, t, recs, att))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions": sessions, "trainees": views, "requests": requests, "storageReady": s.cfg.Media != nil,
@@ -333,6 +387,96 @@ func (s *Server) adminAddCoachSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, cs)
 }
 
+// POST /v1/admin/coach/sessions/{id}/attendees {"traineeId"} or {"uid"}: this
+// person came to the session.
+func (s *Server) adminAddAttendee(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	var in struct {
+		TraineeID int64  `json:"traineeId"`
+		UID       string `json:"uid"` // someone with an account, from the user search
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if _, ok := s.sessionsByID(ctx)[id]; !ok {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	var t store.Trainee
+	var err error
+	if in.UID != "" {
+		var u store.User
+		if u, err = s.store.GetUser(ctx, in.UID); err == nil {
+			t, err = s.traineeForUser(ctx, u)
+		}
+	} else {
+		t, err = s.store.GetTrainee(ctx, in.TraineeID)
+	}
+	if err == nil {
+		err = s.store.AddAttendance(ctx, id, t.ID)
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee or session not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "add attendance", err)
+		return
+	}
+	s.writeTrainee(w, r, t)
+}
+
+// DELETE /v1/admin/coach/sessions/{id}/attendees/{trainee}: takes someone off
+// the session. Their talks there come first: those are moved or deleted.
+func (s *Server) adminRemoveAttendee(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, ok := pathID(r)
+	tid, terr := strconv.ParseInt(r.PathValue("trainee"), 10, 64)
+	if !ok || terr != nil {
+		writeError(w, http.StatusNotFound, "attendee or session not found")
+		return
+	}
+	t, err := s.store.GetTrainee(ctx, tid)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "attendee not found")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "get trainee", err)
+		return
+	}
+	recs, err := s.store.ListRecordings(ctx, tid)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	for _, rec := range recs {
+		if rec.SessionID != nil && *rec.SessionID == id {
+			coachError(w, http.StatusConflict, "has_talks", "they have talks in this session: move or delete those first")
+			return
+		}
+	}
+	if err := s.store.RemoveAttendance(ctx, id, tid); err != nil {
+		s.serverError(w, "remove attendance", err)
+		return
+	}
+	s.writeTrainee(w, r, t)
+}
+
+func (s *Server) writeTrainee(w http.ResponseWriter, r *http.Request, t store.Trainee) {
+	recs, err := s.store.ListRecordings(r.Context(), t.ID)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.adminTraineeView(r.Context(), t, recs, s.attendanceOf(r.Context(), t.ID)))
+}
+
 func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		FirstName string `json:"firstName"`
@@ -362,7 +506,7 @@ func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 			s.serverError(w, "list recordings", err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, recs))
+		writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, recs, s.attendanceOf(r.Context(), t.ID)))
 		return
 	}
 	t := store.Trainee{FirstName: clip(strings.TrimSpace(in.FirstName), 80), LastName: clip(strings.TrimSpace(in.LastName), 80)}
@@ -375,7 +519,7 @@ func (s *Server) adminAddTrainee(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "add trainee", err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, nil))
+	writeJSON(w, http.StatusCreated, s.adminTraineeView(r.Context(), t, nil, nil))
 }
 
 // traineeForUser is the attendee profile joined to an account, made from the
@@ -463,7 +607,7 @@ func (s *Server) adminUpdateTrainee(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	recs, _ := s.store.ListRecordings(r.Context(), id)
-	writeJSON(w, http.StatusOK, s.adminTraineeView(r.Context(), t, recs))
+	writeJSON(w, http.StatusOK, s.adminTraineeView(r.Context(), t, recs, s.attendanceOf(r.Context(), t.ID)))
 }
 
 // DELETE /v1/admin/coach/trainees/{id}: the profile and every recording.
@@ -641,7 +785,7 @@ func (s *Server) windowAction(w http.ResponseWriter, r *http.Request, t store.Tr
 		}
 	}
 	recs, _ := s.store.ListRecordings(ctx, t.ID)
-	view := s.adminTraineeView(ctx, t, recs)
+	view := s.adminTraineeView(ctx, t, recs, s.attendanceOf(ctx, t.ID))
 	view.Window = viewWindow(win, now)
 	writeJSON(w, http.StatusOK, map[string]any{"trainee": view, "window": view.Window})
 }
@@ -677,7 +821,7 @@ func (s *Server) adminListTraineeRecordings(w http.ResponseWriter, r *http.Reque
 		}
 		out = append(out, v)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"trainee": s.adminTraineeView(r.Context(), t, recs), "recordings": out})
+	writeJSON(w, http.StatusOK, map[string]any{"trainee": s.adminTraineeView(r.Context(), t, recs, s.attendanceOf(r.Context(), t.ID)), "recordings": out})
 }
 
 type newRecording struct {
@@ -719,6 +863,31 @@ func checkNewRecording(w http.ResponseWriter, in *newRecording) (string, bool) {
 	return ext, true
 }
 
+// attend keeps that they came to the talk's session, even if the talk is
+// deleted later.
+func (s *Server) attend(ctx context.Context, rec store.Recording) {
+	if rec.SessionID == nil {
+		return
+	}
+	if err := s.store.AddAttendance(ctx, *rec.SessionID, rec.TraineeID); err != nil {
+		s.log.Error("add attendance", "err", err)
+	}
+}
+
+// todaysSession is the session this attendee came to today, so what they send
+// from their own phone lands in it. 0 when there is none.
+func (s *Server) todaysSession(ctx context.Context, traineeID int64, now time.Time) int64 {
+	today := now.In(coachZone).Format("2006-01-02")
+	sessions := s.sessionsByID(ctx)
+	var id int64
+	for _, a := range s.attendanceOf(ctx, traineeID) {
+		if sessions[a.SessionID].HeldOn == today {
+			id = max(id, a.SessionID)
+		}
+	}
+	return id
+}
+
 // createRecording saves the row and returns it with a signed upload link.
 func (s *Server) createRecording(w http.ResponseWriter, r *http.Request, in newRecording, ext, by string) {
 	rec := store.Recording{
@@ -739,6 +908,7 @@ func (s *Server) createRecording(w http.ResponseWriter, r *http.Request, in newR
 		s.serverError(w, "add recording", err)
 		return
 	}
+	s.attend(r.Context(), rec)
 	link, err := s.cfg.Media.UploadURL(rec.Object, rec.ContentType, uploadLinkTTL)
 	if err != nil {
 		s.serverError(w, "sign upload link", err)
@@ -1001,6 +1171,9 @@ func (s *Server) adminUpdateRecording(w http.ResponseWriter, r *http.Request) {
 		s.serverError(w, "update recording", err)
 		return
 	}
+	if in.SessionID != nil {
+		s.attend(r.Context(), rec)
+	}
 	writeJSON(w, http.StatusOK, adminRecording{Recording: rec})
 }
 
@@ -1182,7 +1355,7 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 		coachError(w, http.StatusForbidden, code, msg)
 		return
 	}
-	in.TraineeID = t.ID
+	in.TraineeID, in.SessionID = t.ID, s.todaysSession(r.Context(), t.ID, time.Now())
 	s.createRecording(w, r, in, ext, "trainee")
 }
 

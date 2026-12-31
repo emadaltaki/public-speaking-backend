@@ -114,6 +114,42 @@ func TestCoachFlow(t *testing.T) {
 		t.Fatalf("attendee page: %v", first)
 	}
 
+	// Coming to a session is kept apart from talks; someone with a talk there
+	// can't be taken off.
+	sid := itoa(int64(num(sess["id"])))
+	came := func(body map[string]any, id any) map[string]any {
+		for _, x := range body["sessions"].([]any) {
+			if x := x.(map[string]any); num(x["id"]) == num(id) {
+				return x
+			}
+		}
+		return nil
+	}
+	if at := came(page["trainee"].(map[string]any), sess["id"]); at == nil || num(at["talks"]) != 1 || num(at["toReview"]) != 1 {
+		t.Fatalf("a talk counts as coming: %v", page["trainee"])
+	}
+	if rec, body := do(t, h, "DELETE", "/v1/admin/coach/sessions/"+sid+"/attendees/"+itoa(tid), "coach", nil); rec.Code != 409 || body["code"] != "has_talks" {
+		t.Fatalf("remove with talks: %d %v", rec.Code, body)
+	}
+	_, today := do(t, h, "POST", "/v1/admin/coach/sessions", "coach", map[string]any{"title": "Today", "heldOn": time.Now().In(coachZone).Format("2006-01-02")})
+	todayPath := "/v1/admin/coach/sessions/" + itoa(int64(num(today["id"]))) + "/attendees"
+	if rec, _ := do(t, h, "POST", todayPath, "alice", map[string]any{"traineeId": tid}); rec.Code != 403 {
+		t.Fatalf("non-admin adding: %d", rec.Code)
+	}
+	if rec, body := do(t, h, "POST", todayPath, "coach", map[string]any{"traineeId": tid}); rec.Code != 200 || came(body, today["id"]) == nil || num(came(body, today["id"])["talks"]) != 0 {
+		t.Fatalf("add attendee: %d %v", rec.Code, body)
+	}
+	if rec, body := do(t, h, "DELETE", todayPath+"/"+itoa(tid), "coach", nil); rec.Code != 200 || came(body, today["id"]) != nil {
+		t.Fatalf("remove attendee: %d %v", rec.Code, body)
+	}
+	if rec, _ := do(t, h, "POST", todayPath, "coach", map[string]any{"traineeId": 999}); rec.Code != 404 {
+		t.Fatalf("unknown attendee: %d", rec.Code)
+	}
+	if rec, _ := do(t, h, "POST", "/v1/admin/coach/sessions/999/attendees", "coach", map[string]any{"traineeId": tid}); rec.Code != 404 {
+		t.Fatalf("unknown session: %d", rec.Code)
+	}
+	do(t, h, "POST", todayPath, "coach", map[string]any{"traineeId": tid})
+
 	// An invite joins the profile to Alice's account; the link works once.
 	rec, inv := do(t, h, "POST", path+"/invite", "coach", nil)
 	if rec.Code != 200 || !strings.HasPrefix(inv["url"].(string), "https://speakunshaken.com/training?invite=") {
@@ -192,7 +228,7 @@ func TestCoachFlow(t *testing.T) {
 		t.Fatalf("after window: %v", ov)
 	}
 	for i := 0; i < 3; i++ {
-		if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", self); rec.Code != 201 {
+		if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", self); rec.Code != 201 || num(body["recording"].(map[string]any)["sessionId"]) != num(today["id"]) {
 			t.Fatalf("self upload %d: %d %v", i, rec.Code, body)
 		}
 	}

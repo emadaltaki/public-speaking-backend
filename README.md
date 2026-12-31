@@ -50,6 +50,8 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | PATCH | `/v1/admin/bookings/{id}` | admin | Set `status` to `new`, `contacted`, `scheduled` or `closed` |
 | GET | `/v1/admin/coach` | admin | Training with a coach: sessions, attendees (with linked email, recording counts and upload window) and "Let my coach record me" requests |
 | POST | `/v1/admin/coach/sessions` | admin | `{"title","heldOn":"2027-01-10"}` |
+| POST | `/v1/admin/coach/sessions/{id}/attendees` | admin | `{"traineeId"}` or `{"uid"}`: this person came to the session |
+| DELETE | `/v1/admin/coach/sessions/{id}/attendees/{trainee}` | admin | Takes them off it; 409 `has_talks` while they have talks there |
 | POST | `/v1/admin/coach/trainees` | admin | `{"firstName","lastName"}`: an attendee with no account yet |
 | GET | `/v1/admin/coach/users?q=` | admin | Accounts by any part of their name or email (20 at most), each with `traineeId` when they're already an attendee. Add one with `POST /v1/admin/coach/trainees` `{"uid"}` |
 | PATCH/DELETE | `/v1/admin/coach/trainees/{id}` | admin | Rename or delete the attendee with every recording and file |

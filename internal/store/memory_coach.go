@@ -22,6 +22,37 @@ func (m *Memory) AddCoachSession(_ context.Context, title, heldOn string) (Coach
 	return s, nil
 }
 
+func (m *Memory) AddAttendance(_ context.Context, sessionID, traineeID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.traineeIndex(traineeID) < 0 || !slices.ContainsFunc(m.coachSessions, func(s CoachSession) bool { return s.ID == sessionID }) {
+		return ErrNotFound
+	}
+	if a := (Attendance{sessionID, traineeID}); !slices.Contains(m.attendance, a) {
+		m.attendance = append(m.attendance, a)
+	}
+	return nil
+}
+
+func (m *Memory) RemoveAttendance(_ context.Context, sessionID, traineeID int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.attendance = slices.DeleteFunc(m.attendance, func(a Attendance) bool { return a == Attendance{sessionID, traineeID} })
+	return nil
+}
+
+func (m *Memory) ListAttendance(_ context.Context, traineeID int64) ([]Attendance, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Attendance{}
+	for _, a := range m.attendance {
+		if traineeID == 0 || a.TraineeID == traineeID {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}
+
 func (m *Memory) ListCoachSessions(context.Context) ([]CoachSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -127,6 +158,7 @@ func (m *Memory) DeleteTrainee(_ context.Context, id int64) error {
 
 // dropTraineeData removes what belongs to a deleted trainee. Callers hold mu.
 func (m *Memory) dropTraineeData(id int64) {
+	m.attendance = slices.DeleteFunc(m.attendance, func(a Attendance) bool { return a.TraineeID == id })
 	recs := m.recordings[:0]
 	for _, r := range m.recordings {
 		if r.TraineeID != id {
@@ -165,10 +197,15 @@ func (m *Memory) LinkTrainee(_ context.Context, id int64, uid string) (Trainee, 
 	for _, other := range m.trainees {
 		if other.UID == uid {
 			// The account already has a profile: move this one's recordings
-			// there and drop this one.
+			// and sessions there and drop this one.
 			for k := range m.recordings {
 				if m.recordings[k].TraineeID == id {
 					m.recordings[k].TraineeID = other.ID
+				}
+			}
+			for _, a := range slices.Clone(m.attendance) {
+				if moved := (Attendance{a.SessionID, other.ID}); a.TraineeID == id && !slices.Contains(m.attendance, moved) {
+					m.attendance = append(m.attendance, moved)
 				}
 			}
 			m.trainees = append(m.trainees[:i], m.trainees[i+1:]...)

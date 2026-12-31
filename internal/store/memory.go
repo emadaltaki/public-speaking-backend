@@ -24,6 +24,7 @@ type Memory struct {
 	nextID   int64
 
 	coachSessions []CoachSession
+	attendance    []Attendance
 	trainees      []Trainee
 	recordings    []Recording
 	invites       map[string]memInvite

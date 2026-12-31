@@ -40,6 +40,28 @@ func (p *Postgres) ListCoachSessions(ctx context.Context) ([]CoachSession, error
 
 const traineeCols = `id, first_name, last_name, COALESCE(uid, ''), linked_at, created_at`
 
+func (p *Postgres) AddAttendance(ctx context.Context, sessionID, traineeID int64) error {
+	_, err := p.pool.Exec(ctx, `INSERT INTO coach_attendance (session_id, trainee_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, sessionID, traineeID)
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "23503" { // unknown trainee or session
+		return ErrNotFound
+	}
+	return err
+}
+
+func (p *Postgres) RemoveAttendance(ctx context.Context, sessionID, traineeID int64) error {
+	_, err := p.pool.Exec(ctx, `DELETE FROM coach_attendance WHERE session_id = $1 AND trainee_id = $2`, sessionID, traineeID)
+	return err
+}
+
+func (p *Postgres) ListAttendance(ctx context.Context, traineeID int64) ([]Attendance, error) {
+	rows, err := p.pool.Query(ctx, `SELECT session_id, trainee_id FROM coach_attendance WHERE $1 = 0 OR trainee_id = $1 ORDER BY created_at`, traineeID)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Attendance])
+}
+
 func scanTrainee(row pgx.Row) (Trainee, error) {
 	var t Trainee
 	err := row.Scan(&t.ID, &t.FirstName, &t.LastName, &t.UID, &t.LinkedAt, &t.CreatedAt)
@@ -134,8 +156,12 @@ func (p *Postgres) LinkTrainee(ctx context.Context, id int64, uid string) (Train
 			return err
 		}
 		// The account already has a profile: move this one's recordings
-		// there and drop this one.
+		// and sessions there and drop this one.
 		if _, err := tx.Exec(ctx, `UPDATE coach_recordings SET trainee_id = $2 WHERE trainee_id = $1`, id, other.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO coach_attendance (session_id, trainee_id)
+			SELECT session_id, $2 FROM coach_attendance WHERE trainee_id = $1 ON CONFLICT DO NOTHING`, id, other.ID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM trainees WHERE id = $1`, id); err != nil {
