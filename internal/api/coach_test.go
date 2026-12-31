@@ -144,6 +144,17 @@ func TestCoachFlow(t *testing.T) {
 		t.Fatalf("bob reading alice's recording: %d %v", rec.Code, body)
 	}
 
+	// A rating stays with the coach until the talk is shared, and is 1 to 10.
+	if rec, body := do(t, h, "PATCH", "/v1/admin/coach/recordings/"+rid, "coach", map[string]any{"coachScore": 11}); rec.Code != 400 {
+		t.Fatalf("rating of 11: %d %v", rec.Code, body)
+	}
+	if rec, body := do(t, h, "PATCH", "/v1/admin/coach/recordings/"+rid, "coach", map[string]any{"coachScore": 8}); rec.Code != 200 || num(body["coachScore"]) != 8 {
+		t.Fatalf("rating of 8: %d %v", rec.Code, body)
+	}
+	if _, one := do(t, h, "GET", "/v1/coach/recordings/"+rid, "alice", nil); one["coachScore"] != nil {
+		t.Fatalf("alice sees the rating before it's shared: %v", one)
+	}
+
 	// The coach edits, adds a note and shares.
 	rec, shared := do(t, h, "PATCH", "/v1/admin/coach/recordings/"+rid, "coach", map[string]any{
 		"feedback":  map[string]any{"wentWell": []string{"Clear opening", " "}, "workOn": []string{"Fewer ums"}, "nextStep": "Pause."},
@@ -154,7 +165,7 @@ func TestCoachFlow(t *testing.T) {
 	}
 	_, one := do(t, h, "GET", "/v1/coach/recordings/"+rid, "alice", nil)
 	fb := one["feedback"].(map[string]any)
-	if one["status"] != "shared" || one["coachNote"] != "Great first talk!" || len(fb["wentWell"].([]any)) != 1 || one["playUrl"] == "" || one["sessionTitle"] != "Toronto" || one["sessionDate"] != "2027-01-10" || num(one["sessionId"]) != num(sess["id"]) {
+	if one["status"] != "shared" || one["coachNote"] != "Great first talk!" || num(one["coachScore"]) != 8 || len(fb["wentWell"].([]any)) != 1 || one["playUrl"] == "" || one["sessionTitle"] != "Toronto" || one["sessionDate"] != "2027-01-10" || num(one["sessionId"]) != num(sess["id"]) {
 		t.Fatalf("alice shared view: %v", one)
 	}
 	_, mine = do(t, h, "GET", "/v1/coach/me", "alice", nil)

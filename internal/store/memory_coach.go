@@ -297,6 +297,14 @@ func (m *Memory) UpdateRecording(_ context.Context, id int64, upd RecordingUpdat
 	if upd.CoachNote != nil {
 		r.CoachNote = *upd.CoachNote
 	}
+	if upd.CoachScore != nil {
+		if *upd.CoachScore == 0 {
+			r.CoachScore = nil
+		} else {
+			v := *upd.CoachScore
+			r.CoachScore = &v
+		}
+	}
 	if upd.SessionID != nil {
 		if *upd.SessionID == 0 {
 			r.SessionID = nil

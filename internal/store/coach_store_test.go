@@ -61,6 +61,18 @@ func TestCoachStoreContract(t *testing.T) {
 				t.Fatalf("update recording: %v %+v", err, r)
 			}
 
+			// The coach's rating is kept, survives other changes, and 0 clears it.
+			eight, none := 8, 0
+			if r, err = st.UpdateRecording(ctx, r.ID, RecordingUpdate{CoachScore: &eight}); err != nil || r.CoachScore == nil || *r.CoachScore != 8 {
+				t.Fatalf("rate: %v %+v", err, r)
+			}
+			if r, err = st.UpdateRecording(ctx, r.ID, RecordingUpdate{CoachNote: &note}); err != nil || r.CoachScore == nil {
+				t.Fatalf("rating lost: %v %+v", err, r)
+			}
+			if r, err = st.UpdateRecording(ctx, r.ID, RecordingUpdate{CoachScore: &none}); err != nil || r.CoachScore != nil {
+				t.Fatalf("clear rating: %v %+v", err, r)
+			}
+
 			// Invites work once, until they expire.
 			if err := st.AddInvite(ctx, uid+"-code", a.ID, time.Now().Add(time.Hour)); err != nil {
 				t.Fatal(err)

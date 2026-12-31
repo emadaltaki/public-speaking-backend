@@ -206,6 +206,7 @@ type traineeRecording struct {
 	SharedAt        *time.Time     `json:"sharedAt,omitempty"`
 	Feedback        *coachFeedback `json:"feedback,omitempty"`
 	CoachNote       string         `json:"coachNote,omitempty"`
+	CoachScore      *int           `json:"coachScore,omitempty"` // the coach's own rating out of 10
 	Score           *scoreLine     `json:"score,omitempty"`
 }
 
@@ -245,7 +246,7 @@ func (s *Server) traineeView(r store.Recording, sessions map[int64]store.CoachSe
 			fb = cleanFeedback(fb)
 			out.Feedback = &fb
 		}
-		out.CoachNote, out.SharedAt, out.Score = r.CoachNote, r.SharedAt, scoreOf(r)
+		out.CoachNote, out.CoachScore, out.SharedAt, out.Score = r.CoachNote, r.CoachScore, r.SharedAt, scoreOf(r)
 	case store.RecReview:
 		out.Status = "waiting"
 	case store.RecFailed:
@@ -941,10 +942,11 @@ func (s *Server) adminUpdateRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Feedback  *coachFeedback `json:"feedback"`
-		CoachNote *string        `json:"coachNote"`
-		SessionID *int64         `json:"sessionId"`
-		Shared    *bool          `json:"shared"`
+		Feedback   *coachFeedback `json:"feedback"`
+		CoachNote  *string        `json:"coachNote"`
+		CoachScore *int           `json:"coachScore"` // 1 to 10, 0 clears it
+		SessionID  *int64         `json:"sessionId"`
+		Shared     *bool          `json:"shared"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
@@ -965,6 +967,13 @@ func (s *Server) adminUpdateRecording(w http.ResponseWriter, r *http.Request) {
 	if in.CoachNote != nil {
 		note := clip(strings.TrimSpace(*in.CoachNote), 2000)
 		upd.CoachNote = &note
+	}
+	if in.CoachScore != nil {
+		if *in.CoachScore < 0 || *in.CoachScore > 10 {
+			writeError(w, http.StatusBadRequest, "the rating is from 1 to 10")
+			return
+		}
+		upd.CoachScore = in.CoachScore
 	}
 	if in.SessionID != nil {
 		upd.SessionID = in.SessionID

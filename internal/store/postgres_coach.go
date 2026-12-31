@@ -187,13 +187,13 @@ func (p *Postgres) SearchUsers(ctx context.Context, query string, limit int) ([]
 }
 
 const recordingCols = `id, trainee_id, session_id, kind, object, content_type, topic, uploaded_by, status, error,
-	duration_seconds, ai, feedback, coach_note, created_at, updated_at, shared_at`
+	duration_seconds, ai, feedback, coach_note, coach_score, created_at, updated_at, shared_at`
 
 func scanRecording(row pgx.Row) (Recording, error) {
 	var r Recording
 	var ai, fb []byte
 	err := row.Scan(&r.ID, &r.TraineeID, &r.SessionID, &r.Kind, &r.Object, &r.ContentType, &r.Topic, &r.UploadedBy, &r.Status, &r.Error,
-		&r.DurationSeconds, &ai, &fb, &r.CoachNote, &r.CreatedAt, &r.UpdatedAt, &r.SharedAt)
+		&r.DurationSeconds, &ai, &fb, &r.CoachNote, &r.CoachScore, &r.CreatedAt, &r.UpdatedAt, &r.SharedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -253,9 +253,10 @@ func (p *Postgres) UpdateRecording(ctx context.Context, id int64, upd RecordingU
 			coach_note = COALESCE($7, coach_note),
 			session_id = CASE WHEN $8::bigint IS NULL THEN session_id ELSE NULLIF($8, 0) END,
 			shared_at = CASE WHEN $9::boolean IS NULL THEN shared_at WHEN $9 THEN now() ELSE NULL END,
+			coach_score = CASE WHEN $10::int IS NULL THEN coach_score ELSE NULLIF($10::int, 0) END,
 			updated_at = now()
 		WHERE id = $1
-		RETURNING `+recordingCols, id, upd.Status, upd.Error, upd.DurationSeconds, ai, fb, upd.CoachNote, upd.SessionID, upd.Shared))
+		RETURNING `+recordingCols, id, upd.Status, upd.Error, upd.DurationSeconds, ai, fb, upd.CoachNote, upd.SessionID, upd.Shared, upd.CoachScore))
 }
 
 func (p *Postgres) DeleteRecording(ctx context.Context, id int64) error {

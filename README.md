@@ -60,7 +60,7 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | POST | `/v1/admin/coach/windows` | admin | `{"email"}`: opens a window for that account, making its attendee profile if needed (which unlocks their section). 404 `no_account` if nobody has signed up with it |
 | POST | `/v1/admin/coach/recordings` | admin | `{"traineeId","sessionId","kind":"video"|"audio","contentType","size","durationSeconds","topic"}`. Returns the recording and `upload: {url, method: "PUT", headers}`: a signed Cloud Storage link the browser uploads the file to |
 | POST | `/v1/admin/coach/recordings/{id}/uploaded` | admin | `{"durationSeconds"}` after the upload. Transcribes the file from storage, scores the voice and saves a bullet-point draft (`status` becomes `review`, or `failed` with `error`). `.../analyze` runs it again |
-| GET/PATCH/DELETE | `/v1/admin/coach/recordings/{id}` | admin | Full recording with `ai`, `feedback`, `playUrl`. PATCH `{"feedback":{"wentWell":[],"workOn":[],"nextStep"},"coachNote","sessionId","shared":true}` |
+| GET/PATCH/DELETE | `/v1/admin/coach/recordings/{id}` | admin | Full recording with `ai`, `feedback`, `playUrl`. PATCH `{"feedback":{"wentWell":[],"workOn":[],"nextStep"},"coachNote","coachScore":1-10 (0 clears),"sessionId","shared":true}` |
 | GET | `/v1/coach/me` | user | `linked` (section unlocked), `window`, `requested`, their `recordings` (feedback only once shared) and `progress` (scores of shared ones, oldest first) |
 | POST | `/v1/coach/claim` | user | `{"code"}` from an invite link. 410 `used`/`expired`, 404 `invalid`, 409 `other_account` |
 | POST | `/v1/coach/request` | user | "Let my coach record me": shows up in the coach's requests |

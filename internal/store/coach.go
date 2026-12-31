@@ -64,6 +64,7 @@ type Recording struct {
 	AI              json.RawMessage `json:"ai,omitempty"`
 	Feedback        json.RawMessage `json:"feedback,omitempty"`
 	CoachNote       string          `json:"coachNote"`
+	CoachScore      *int            `json:"coachScore"` // the coach's own rating, 1 to 10
 	CreatedAt       time.Time       `json:"createdAt"`
 	UpdatedAt       time.Time       `json:"updatedAt"`
 	SharedAt        *time.Time      `json:"sharedAt"`
@@ -77,6 +78,7 @@ type RecordingUpdate struct {
 	AI              json.RawMessage
 	Feedback        json.RawMessage
 	CoachNote       *string
+	CoachScore      *int   // 0 clears it
 	SessionID       *int64 // 0 clears it
 	Shared          *bool  // true sets shared_at to now, false clears it
 }
