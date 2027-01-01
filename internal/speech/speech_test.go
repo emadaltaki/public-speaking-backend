@@ -231,3 +231,34 @@ func TestCleanPractice(t *testing.T) {
 		t.Fatalf("known game kept: %+v", fb.Practice)
 	}
 }
+
+func TestTranscribeURL(t *testing.T) {
+	var elevenSource, deepgramBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/listen" {
+			b, _ := io.ReadAll(r.Body)
+			deepgramBody = string(b)
+			io.WriteString(w, `{"results":{"channels":[{"alternatives":[{"words":[{"word":"hi","punctuated_word":"Hi","start":0,"end":0.2}]}]}]}}`)
+			return
+		}
+		_ = r.ParseMultipartForm(1 << 20)
+		elevenSource = r.FormValue("source_url")
+		if r.MultipartForm != nil && len(r.MultipartForm.File) > 0 {
+			t.Error("a link transcription shouldn't upload a file")
+		}
+		io.WriteString(w, `{"words":[{"text":"Hi","start":0.1,"end":0.3,"type":"word"}]}`)
+	}))
+	defer srv.Close()
+	e := ElevenLabs{APIKey: "k", BaseURL: srv.URL}
+	if got, err := e.TranscribeURL(context.Background(), "https://storage.example/v.mp4?sig", "en"); err != nil || len(got) != 1 || elevenSource != "https://storage.example/v.mp4?sig" {
+		t.Fatalf("elevenlabs: %v %+v %q", err, got, elevenSource)
+	}
+	d := Deepgram{APIKey: "k", BaseURL: srv.URL}
+	if got, err := d.TranscribeURL(context.Background(), "https://storage.example/a.webm", "en"); err != nil || len(got) != 1 || !strings.Contains(deepgramBody, `"url":"https://storage.example/a.webm"`) {
+		t.Fatalf("deepgram: %v %+v %q", err, got, deepgramBody)
+	}
+	var f Transcriber = Fallback{Primary: e, Backup: d}
+	if _, ok := f.(URLTranscriber); !ok {
+		t.Fatal("Fallback should read links")
+	}
+}

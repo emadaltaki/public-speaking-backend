@@ -18,12 +18,23 @@ type Memory struct {
 	sends    map[string][]time.Time
 	streak   map[string]bool
 	reports  []memReport
+	retries  []memRetry
+	guests   []memGuest
 	bookings []Booking
 	nextID   int64
+
+	coachSessions []CoachSession
+	attendance    []Attendance
+	trainees      []Trainee
+	recordings    []Recording
+	invites       map[string]memInvite
+	windows       []UploadWindow
+	requests      map[string]time.Time
 }
 
 func NewMemory() *Memory {
-	return &Memory{users: map[string]User{}, codes: map[string]EmailCode{}, sends: map[string][]time.Time{}, streak: map[string]bool{}}
+	return &Memory{users: map[string]User{}, codes: map[string]EmailCode{}, sends: map[string][]time.Time{}, streak: map[string]bool{},
+		invites: map[string]memInvite{}, requests: map[string]time.Time{}}
 }
 
 func (m *Memory) id() int64 { m.nextID++; return m.nextID }
@@ -368,4 +379,84 @@ func (m *Memory) CountSpeechReportsSince(_ context.Context, uid string, since ti
 		}
 	}
 	return n, nil
+}
+
+type memRetry struct {
+	uid       string
+	reportID  int64
+	moment    int
+	stars     int
+	createdAt time.Time
+}
+
+func (m *Memory) AddSpeechRetry(_ context.Context, uid string, reportID int64, moment, stars int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.retries = append(m.retries, memRetry{uid, reportID, moment, stars, time.Now()})
+	return nil
+}
+
+func (m *Memory) CountSpeechRetriesSince(_ context.Context, uid string, since time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, r := range m.retries {
+		if r.uid == uid && r.createdAt.After(since) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *Memory) BestRetryStars(_ context.Context, uid string, reportID int64) (map[int]int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[int]int{}
+	for _, r := range m.retries {
+		if r.uid == uid && r.reportID == reportID {
+			if best, ok := out[r.moment]; !ok || r.stars > best {
+				out[r.moment] = r.stars
+			}
+		}
+	}
+	return out, nil
+}
+
+type memGuest struct {
+	id        int64
+	guestID   string
+	ip        string
+	createdAt time.Time
+}
+
+func (m *Memory) CountGuestAnalysesSince(_ context.Context, guestID, ip string, since time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, g := range m.guests {
+		if (g.guestID == guestID || g.ip == ip) && g.createdAt.After(since) {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *Memory) AddGuestAnalysis(_ context.Context, guestID, ip string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.id()
+	m.guests = append(m.guests, memGuest{id, guestID, ip, time.Now()})
+	return id, nil
+}
+
+func (m *Memory) DeleteGuestAnalysis(_ context.Context, id int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, g := range m.guests {
+		if g.id == id {
+			m.guests = append(m.guests[:i], m.guests[i+1:]...)
+			break
+		}
+	}
+	return nil
 }

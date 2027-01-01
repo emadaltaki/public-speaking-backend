@@ -27,6 +27,10 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 		database = "memory (data is lost on restart: set DATABASE_URL)"
 	}
 	out := map[string]string{"status": status, "database": database}
+	// Which features are switched on, never the settings' values.
+	out["coachStorage"] = onOff(s.cfg.Media != nil)
+	out["aiCoach"] = onOff(s.cfg.Coach != nil)
+	out["admins"] = strconv.Itoa(len(s.cfg.AdminEmails))
 	if s.cfg.BuildInfo != "" {
 		out["build"] = s.cfg.BuildInfo
 	}
@@ -44,7 +48,13 @@ func (s *Server) root(w http.ResponseWriter, r *http.Request) {
 // --- users ---
 
 func (s *Server) getMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, userFrom(r.Context()))
+	u := userFrom(r.Context())
+	_, err := s.store.GetTraineeByUID(r.Context(), u.UID)
+	writeJSON(w, http.StatusOK, struct {
+		*store.User
+		IsAdmin     bool `json:"isAdmin"`
+		CoachLinked bool `json:"coachLinked"` // Training with a coach is unlocked
+	}{u, s.isAdminUser(u), err == nil})
 }
 
 func (s *Server) patchMe(w http.ResponseWriter, r *http.Request) {
@@ -328,6 +338,9 @@ func queryInt(r *http.Request, key string, def, lo, hi int) int {
 // clientIP uses the first X-Forwarded-For hop, which Cloud Run and most hosts
 // set to the real client address.
 func clientIP(r *http.Request) string {
+	if ip := strings.TrimSpace(r.Header.Get("X-Real-Ip")); ip != "" { // set by Vercel
+		return ip
+	}
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 		return strings.TrimSpace(strings.Split(xff, ",")[0])
 	}
@@ -375,4 +388,11 @@ func (l *rateLimiter) allow(key string) bool {
 	}
 	l.hits[key] = append(recent, now)
 	return true
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
 }

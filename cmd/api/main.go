@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/emadaltaki/public-speaking-backend/internal/api"
 	"github.com/emadaltaki/public-speaking-backend/internal/auth"
 	"github.com/emadaltaki/public-speaking-backend/internal/mail"
+	"github.com/emadaltaki/public-speaking-backend/internal/media"
 	"github.com/emadaltaki/public-speaking-backend/internal/speech"
 	"github.com/emadaltaki/public-speaking-backend/internal/store"
 )
@@ -102,11 +104,35 @@ func run(log *slog.Logger) error {
 	case deepgram != nil:
 		transcriber = deepgram
 	}
+	var judge speech.Judge
 	if key := getenv("ANTHROPIC_API_KEY"); key != "" {
-		coach = speech.NewClaude(key).WithModel(env("CLAUDE_COACH_MODEL", "claude-sonnet-5-5"))
+		claude := speech.NewClaude(key).
+			WithModel(env("CLAUDE_COACH_MODEL", "claude-sonnet-5-5")).
+			WithRetryModel(env("CLAUDE_RETRY_MODEL", "claude-opus-5-5"))
+		coach, judge = claude, claude
 	}
 	if transcriber == nil || coach == nil {
 		log.Warn("DEEPGRAM_API_KEY (or ELEVENLABS_API_KEY) or ANTHROPIC_API_KEY not set: the speaking coach is off")
+	}
+
+	// Training with a coach keeps videos and voice recordings in a private
+	// Google Cloud Storage bucket. The key may be pasted as JSON or base64.
+	var mediaStore media.Storage
+	if bucket, key := getenv("COACH_BUCKET"), unquote(getenv("COACH_STORAGE_KEY")); bucket != "" && key != "" {
+		raw := []byte(key)
+		if !strings.HasPrefix(strings.TrimSpace(key), "{") {
+			if dec, err := base64.StdEncoding.DecodeString(key); err == nil {
+				raw = dec
+			}
+		}
+		if g, err := media.NewGCS(bucket, raw); err != nil {
+			log.Error("COACH_STORAGE_KEY can't be read: coach recordings are off", "err", err)
+		} else {
+			mediaStore = g
+			log.Info("coach recordings are stored in Google Cloud Storage", "bucket", bucket)
+		}
+	} else {
+		log.Warn("COACH_BUCKET or COACH_STORAGE_KEY not set: coach recordings are off")
 	}
 
 	srv := api.NewServer(api.Config{
@@ -123,6 +149,8 @@ func run(log *slog.Logger) error {
 		DefaultTimeZone: env("DEFAULT_TIME_ZONE", "America/Toronto"),
 		Transcriber:     transcriber,
 		Coach:           coach,
+		Judge:           judge,
+		Media:           mediaStore,
 	}, st, auth.NewFirebaseVerifier(projectID), log)
 
 	httpServer := &http.Server{

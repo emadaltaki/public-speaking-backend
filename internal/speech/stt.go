@@ -30,6 +30,12 @@ type Transcriber interface {
 	Transcribe(ctx context.Context, audio []byte, filename, contentType, lang string) ([]Word, error)
 }
 
+// URLTranscriber transcribes a file the service downloads itself, such as a
+// signed cloud storage link to a coach-session video.
+type URLTranscriber interface {
+	TranscribeURL(ctx context.Context, fileURL, lang string) ([]Word, error)
+}
+
 // ElevenLabs uses the Scribe speech-to-text API, which keeps filler words
 // ("um", "uh") in its verbatim transcript.
 type ElevenLabs struct {
@@ -46,16 +52,30 @@ var fillerKeyterms = map[string][]string{
 }
 
 func (e ElevenLabs) Transcribe(ctx context.Context, audio []byte, filename, contentType, lang string) ([]Word, error) {
+	return e.transcribe(ctx, lang, func(mw *multipart.Writer) error {
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, filename))
+		h.Set("Content-Type", contentType)
+		fw, err := mw.CreatePart(h)
+		if err != nil {
+			return err
+		}
+		_, err = fw.Write(audio)
+		return err
+	})
+}
+
+// TranscribeURL has Scribe download the file (audio or video) itself.
+func (e ElevenLabs) TranscribeURL(ctx context.Context, fileURL, lang string) ([]Word, error) {
+	return e.transcribe(ctx, lang, func(mw *multipart.Writer) error {
+		return mw.WriteField("source_url", fileURL)
+	})
+}
+
+func (e ElevenLabs) transcribe(ctx context.Context, lang string, addSource func(*multipart.Writer) error) ([]Word, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
-	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, filename))
-	h.Set("Content-Type", contentType)
-	fw, err := mw.CreatePart(h)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := fw.Write(audio); err != nil {
+	if err := addSource(mw); err != nil {
 		return nil, err
 	}
 	model := e.Model

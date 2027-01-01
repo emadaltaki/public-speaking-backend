@@ -37,6 +37,8 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | GET/POST | `/v1/cron/streak-reminders` | `Authorization: Bearer CRON_SECRET` | Run hourly (see `.github/workflows/streak-reminders.yml`). Emails people whose local time is 19:00 or later, who have a streak and haven't played the daily round today. At most once per person per day. Returns counts |
 | GET/POST | `/v1/email/unsubscribe?u=&t=` | signed link | Turns off streak emails (link and List-Unsubscribe header in every streak and welcome email), then redirects to `SITE_URL/account?emails=off` |
 | POST | `/v1/speech/analyze` | user | AI speaking coach. Multipart: `audio` (webm/opus, mp4/AAC, ogg, mp3 or wav, up to 4 MB), `topic`, `lang` (`en`/`ar`), `durationSeconds` (up to 125). ElevenLabs Scribe transcribes with word timings, the API measures pace, pauses and filler words, and Claude scores pace, pauses, fillers, clarity and flow 1-10 with feedback. The audio is never stored. Saves the report and a `speech-coach` game session. Errors `{"error","code"}`: 400 `no_speech`/`bad_audio`, 413 `too_large`, 429 `limit` (15 per user per 24 hours), 502 `upstream`, 503 `not_configured` |
+| POST | `/v1/speech/analyze` (guest) | `X-Guest-Id` header | Visitors without an account get one free coach try: same response with `"id": ""`, nothing saved. 1 per guest id and per IP per 24 hours, else 429 `guest_limit`; a failed try is handed back |
+| POST | `/v1/speech/retry` | user | Fix-it mode. Multipart: `audio` (up to 1 MB), `reportId`, `moment` (index into the report's moments), `lang`. Transcribes the clip and has Claude judge only whether that moment's slip is fixed: `{"passed","stars" (0-3),"feedback","heard","metrics":{"wordsPerMinute","fillerCount","longPauses"},"transcript"}`. 60 tries per user per 24 hours. Best stars per moment appear as `fixes` on `GET /v1/speech/reports/{id}` |
 | GET | `/v1/speech/reports?limit=` | user | The user's coach reports, newest first (summary: scores and overall) |
 | GET | `/v1/speech/reports/{id}` | user | One full report: scores, metrics, moments, strengths, next step, timed transcript |
 | POST | `/v1/games/sessions` | user | Record a finished round: `gameId`, `durationSeconds`, optional `score`, optional `details` object |
@@ -46,6 +48,27 @@ All responses are JSON. Errors look like `{"error": "message"}`.
 | GET | `/v1/bookings` | user | The signed-in user's booking requests |
 | GET | `/v1/admin/bookings?limit=` | admin | All booking requests |
 | PATCH | `/v1/admin/bookings/{id}` | admin | Set `status` to `new`, `contacted`, `scheduled` or `closed` |
+| GET | `/v1/admin/coach` | admin | Training with a coach: sessions, attendees (with linked email, recording counts and upload window) and "Let my coach record me" requests |
+| POST | `/v1/admin/coach/sessions` | admin | `{"title","heldOn":"2027-01-10"}` |
+| POST | `/v1/admin/coach/sessions/{id}/attendees` | admin | `{"traineeId"}` or `{"uid"}`: this person came to the session |
+| DELETE | `/v1/admin/coach/sessions/{id}/attendees/{trainee}` | admin | Takes them off it; 409 `has_talks` while they have talks there |
+| POST | `/v1/admin/coach/trainees` | admin | `{"firstName","lastName"}`: an attendee with no account yet |
+| GET | `/v1/admin/coach/users?q=` | admin | Accounts by any part of their name or email (20 at most), each with `traineeId` when they're already an attendee. Add one with `POST /v1/admin/coach/trainees` `{"uid"}` |
+| PATCH/DELETE | `/v1/admin/coach/trainees/{id}` | admin | Rename or delete the attendee with every recording and file |
+| GET | `/v1/admin/coach/trainees/{id}/recordings` | admin | Their recordings, newest first |
+| POST | `/v1/admin/coach/trainees/{id}/invite` | admin | `{"url","expiresAt"}`: a link to `SITE_URL/training?invite=...` that joins the profile to whoever opens it and signs in. Works once, for 24 hours |
+| POST | `/v1/admin/coach/trainees/{id}/unlink` | admin | Detach the profile from its account (wrong person used the link) |
+| POST | `/v1/admin/coach/trainees/{id}/window` | admin | `{"action":"open"|"extend"|"close"|"session","sessionId"}`: 1-hour upload window (3 recordings) for a linked attendee |
+| POST | `/v1/admin/coach/windows` | admin | `{"email","sessionId"}`: opens a window for that account, making its attendee profile if needed (which unlocks their section). 404 `no_account` if nobody has signed up with it |
+| POST | `/v1/admin/coach/recordings` | admin | `{"traineeId","sessionId","kind":"video"|"audio","contentType","size","durationSeconds","topic"}`. Returns the recording and `upload: {url, method: "PUT", headers}`: a signed Cloud Storage link the browser uploads the file to |
+| POST | `/v1/admin/coach/recordings/{id}/uploaded` | admin | `{"durationSeconds"}` after the upload. Transcribes the file from storage, scores the voice and saves a bullet-point draft (`status` becomes `review`, or `failed` with `error`). `.../analyze` runs it again |
+| GET/PATCH/DELETE | `/v1/admin/coach/recordings/{id}` | admin | Full recording with `ai`, `feedback`, `playUrl`. PATCH `{"feedback":{"wentWell":[],"workOn":[],"nextStep"},"coachNote","coachScore":1-10 (0 clears),"sessionId","shared":true}` |
+| GET | `/v1/coach/me` | user | `linked` (section unlocked), `window`, `requested`, their `recordings` (feedback only once shared) and `progress` (scores of shared ones, oldest first) |
+| POST | `/v1/coach/claim` | user | `{"code"}` from an invite link. 410 `used`/`expired`, 404 `invalid`, 409 `other_account` |
+| POST | `/v1/coach/request` | user | "Let my coach record me": shows up in the coach's requests |
+| POST | `/v1/coach/recordings` | user | Same body as the admin one, during an open window (403 `closed`/`full`/`locked`) |
+| GET | `/v1/coach/recordings/{id}` | user | One of their recordings with `playUrl` |
+| POST | `/v1/coach/recordings/{id}/uploaded` | user | Their upload finished: runs the AI. The coach reviews before they see feedback |
 
 Game IDs match the Flutter catalog: `triple-step`, `conductor`, `podcast`,
 `autocomplete`. Admins are the emails in `ADMIN_EMAILS`, and their Firebase
@@ -71,7 +94,9 @@ await http.post(
 | `DATABASE_URL` | empty | Neon connection string. Empty means an in-memory store (data lost on restart) |
 | `ALLOWED_ORIGINS` | `https://public-speaking-lemon.vercel.app` | Comma-separated exact origins for CORS |
 | `ALLOW_LOCALHOST` | `true` | Also allow `http://localhost:<port>` for local Flutter runs |
-| `ADMIN_EMAILS` | empty | Comma-separated |
+| `ADMIN_EMAILS` | empty | Comma-separated. Admins also run Training with a coach. `GET /v1/me` returns `isAdmin` and `coachLinked` |
+| `COACH_BUCKET` | empty | Private Cloud Storage bucket for coach-session videos and voice recordings ([setup](docs/coach-storage.md)) |
+| `COACH_STORAGE_KEY` | empty | That bucket's service account key, as JSON or base64 of the JSON. Coach recordings are off without both |
 | `STREAK_EMAILS` | `off` | Welcome and streak emails: `off`, `test` (only the addresses in `STREAK_EMAILS_TEST`) or `on` (everyone who hasn't opted out). Verification codes are not affected |
 | `STREAK_EMAILS_TEST` | empty | Comma-separated addresses that get emails in `test` mode |
 | `CRON_SECRET` | empty | Long random string. Protects the reminder endpoint and signs unsubscribe links; welcome and streak emails stay off without it. Also add it as a GitHub Actions repository secret with the same name |
