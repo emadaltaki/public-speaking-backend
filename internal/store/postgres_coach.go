@@ -321,11 +321,11 @@ func (p *Postgres) UseInvite(ctx context.Context, codeHash string, now time.Time
 	return traineeID, err
 }
 
-const windowCols = `id, trainee_id, opens_at, closes_at, max_uploads, used, COALESCE(session_id, 0)`
+const windowCols = `id, trainee_id, opens_at, closes_at, max_uploads, used, COALESCE(session_id, 0), COALESCE(open_call_id, 0)`
 
 func scanWindow(row pgx.Row) (UploadWindow, error) {
 	var w UploadWindow
-	err := row.Scan(&w.ID, &w.TraineeID, &w.OpensAt, &w.ClosesAt, &w.MaxUploads, &w.Used, &w.SessionID)
+	err := row.Scan(&w.ID, &w.TraineeID, &w.OpensAt, &w.ClosesAt, &w.MaxUploads, &w.Used, &w.SessionID, &w.OpenCallID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return w, ErrNotFound
 	}
@@ -344,7 +344,7 @@ func (p *Postgres) OpenUploadWindow(ctx context.Context, traineeID int64, closes
 }
 
 func (p *Postgres) CurrentUploadWindow(ctx context.Context, traineeID int64) (UploadWindow, error) {
-	return scanWindow(p.pool.QueryRow(ctx, `SELECT `+windowCols+` FROM upload_windows WHERE trainee_id = $1 ORDER BY id DESC LIMIT 1`, traineeID))
+	return scanWindow(p.pool.QueryRow(ctx, `SELECT `+windowCols+` FROM upload_windows WHERE trainee_id = $1 AND open_call_id IS NULL ORDER BY id DESC LIMIT 1`, traineeID))
 }
 
 func (p *Postgres) SetUploadWindowSession(ctx context.Context, id, sessionID int64) (UploadWindow, error) {
@@ -366,6 +366,74 @@ func (p *Postgres) TakeUploadSlot(ctx context.Context, id int64, now time.Time) 
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+const callCols = `id, session_id, opens_at, closes_at, max_uploads`
+
+func scanCall(row pgx.Row) (OpenCall, error) {
+	var c OpenCall
+	err := row.Scan(&c.ID, &c.SessionID, &c.OpensAt, &c.ClosesAt, &c.MaxUploads)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, ErrNotFound
+	}
+	return c, err
+}
+
+func (p *Postgres) StartOpenCall(ctx context.Context, sessionID int64, closesAt time.Time, maxUploads int) (OpenCall, error) {
+	var c OpenCall
+	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE upload_windows SET closes_at = now() WHERE open_call_id IS NOT NULL AND closes_at > now()`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE coach_open_calls SET closes_at = now() WHERE closes_at > now()`); err != nil {
+			return err
+		}
+		var err error
+		c, err = scanCall(tx.QueryRow(ctx, `INSERT INTO coach_open_calls (session_id, closes_at, max_uploads) VALUES ($1, $2, $3) RETURNING `+callCols, sessionID, closesAt, maxUploads))
+		return err
+	})
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "23503" {
+		return OpenCall{}, ErrNotFound
+	}
+	return c, err
+}
+
+func (p *Postgres) CurrentOpenCall(ctx context.Context) (OpenCall, error) {
+	return scanCall(p.pool.QueryRow(ctx, `SELECT `+callCols+` FROM coach_open_calls ORDER BY id DESC LIMIT 1`))
+}
+
+func (p *Postgres) SetOpenCallClose(ctx context.Context, id int64, closesAt time.Time) (OpenCall, error) {
+	var c OpenCall
+	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
+		var err error
+		if c, err = scanCall(tx.QueryRow(ctx, `UPDATE coach_open_calls SET closes_at = $2 WHERE id = $1 RETURNING `+callCols, id, closesAt)); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE upload_windows SET closes_at = $2 WHERE open_call_id = $1`, id, closesAt)
+		return err
+	})
+	return c, err
+}
+
+func (p *Postgres) GetOpenCallWindow(ctx context.Context, callID, traineeID int64) (UploadWindow, error) {
+	return scanWindow(p.pool.QueryRow(ctx, `SELECT `+windowCols+` FROM upload_windows WHERE open_call_id = $1 AND trainee_id = $2`, callID, traineeID))
+}
+
+func (p *Postgres) JoinOpenCall(ctx context.Context, callID, traineeID int64) (UploadWindow, error) {
+	// FOR SHARE: closing the call at the same moment closes this window too.
+	w, err := scanWindow(p.pool.QueryRow(ctx, `
+		WITH c AS (SELECT * FROM coach_open_calls WHERE id = $1 FOR SHARE)
+		INSERT INTO upload_windows (trainee_id, closes_at, max_uploads, session_id, open_call_id)
+			SELECT $2::bigint, closes_at, max_uploads, session_id, id FROM c
+		ON CONFLICT (open_call_id, trainee_id) WHERE open_call_id IS NOT NULL
+			DO UPDATE SET closes_at = EXCLUDED.closes_at
+		RETURNING `+windowCols, callID, traineeID))
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) && pgErr.SQLState() == "23503" {
+		return UploadWindow{}, ErrNotFound
+	}
+	return w, err
 }
 
 func (p *Postgres) AddCoachRequest(ctx context.Context, uid string) error {

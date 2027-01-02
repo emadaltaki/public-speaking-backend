@@ -368,3 +368,104 @@ func TestCoachNeedsVerifiedAdmin(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+func TestCoachOpenForEveryone(t *testing.T) {
+	h, st, _, _ := newCoachServer(t)
+	_, sess := do(t, h, "POST", "/v1/admin/coach/sessions", "coach", map[string]any{"title": "Sunday", "heldOn": "2027-01-03"})
+	sid := num(sess["id"])
+	open := func(body map[string]any) (int, map[string]any) {
+		rec, out := do(t, h, "POST", "/v1/admin/coach/open", "coach", body)
+		v, _ := out["open"].(map[string]any)
+		return rec.Code, v
+	}
+	talk := map[string]any{"kind": "video", "contentType": "video/mp4", "size": 5000, "durationSeconds": 30, "sessionId": 999}
+
+	if rec, _ := do(t, h, "POST", "/v1/admin/coach/open", "alice", map[string]any{"action": "open", "sessionId": sid, "hours": 1}); rec.Code != 403 {
+		t.Fatalf("only the coach opens it: %d", rec.Code)
+	}
+	for _, bad := range []map[string]any{{"action": "open", "hours": 1}, {"action": "open", "sessionId": sid, "hours": 0}, {"action": "open", "sessionId": sid, "hours": 25}, {"action": "nope", "hours": 1}} {
+		if code, _ := open(bad); code != 400 {
+			t.Fatalf("%v: %d", bad, code)
+		}
+	}
+	if _, body := do(t, h, "GET", "/v1/coach/open", "", nil); body["open"] != false {
+		t.Fatalf("closed to start: %v", body)
+	}
+	if rec, _ := do(t, h, "POST", "/v1/coach/recordings", "alice", talk); rec.Code != 403 {
+		t.Fatalf("closed: %d", rec.Code)
+	}
+	if code, v := open(map[string]any{"action": "open", "sessionId": sid, "hours": 2}); code != 200 || v["open"] != true || v["sessionTitle"] != "Sunday" {
+		t.Fatalf("open: %d %v", code, v)
+	}
+
+	// Visitors see it; a brand new account can record and lands in the session.
+	if _, body := do(t, h, "GET", "/v1/coach/open", "", nil); body["open"] != true || body["sessionTitle"] != "Sunday" {
+		t.Fatalf("visitor: %v", body)
+	}
+	_, me := do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	if win := me["window"].(map[string]any); me["linked"] != false || win["open"] != true || num(win["uploadsLeft"]) != 3 || me["openFor"] != "Sunday" {
+		t.Fatalf("new account: %v", me)
+	}
+	rec, made := do(t, h, "POST", "/v1/coach/recordings", "alice", talk)
+	if rec.Code != 201 || num(made["recording"].(map[string]any)["sessionId"]) != sid {
+		t.Fatalf("record: %d %v", rec.Code, made)
+	}
+	rid := itoa(int64(num(made["recording"].(map[string]any)["id"])))
+	if rec, _ := do(t, h, "POST", "/v1/coach/recordings/"+rid+"/uploaded", "alice", nil); rec.Code != 200 {
+		t.Fatalf("uploaded: %d", rec.Code)
+	}
+	_, me = do(t, h, "GET", "/v1/coach/me", "alice", nil)
+	if win := me["window"].(map[string]any); me["linked"] != true || num(win["uploadsLeft"]) != 2 {
+		t.Fatalf("after one: %v", me)
+	}
+
+	// The coach sees whose video it is, in that session only.
+	_, all := do(t, h, "GET", "/v1/admin/coach", "coach", nil)
+	if v := all["open"].(map[string]any); num(v["received"]) != 1 {
+		t.Fatalf("received: %v", v)
+	}
+	_, list := do(t, h, "GET", "/v1/admin/coach/sessions/"+itoa(int64(sid))+"/recordings", "coach", nil)
+	got := list["recordings"].([]any)
+	if len(got) != 1 || got[0].(map[string]any)["traineeName"] != "Alice Smith" || got[0].(map[string]any)["playUrl"] == nil {
+		t.Fatalf("session videos: %v", got)
+	}
+
+	// Three each.
+	for i, want := range []int{201, 201, 403} {
+		rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", talk)
+		if rec.Code != want || (want == 403 && body["code"] != "full") {
+			t.Fatalf("talk %d: %d %v", i+2, rec.Code, body)
+		}
+	}
+	// The coach can still open more for one person.
+	_, tr := do(t, h, "POST", "/v1/admin/coach/windows", "coach", map[string]any{"email": "alice@example.com"})
+	_ = tr
+	if rec, body := do(t, h, "POST", "/v1/coach/recordings", "alice", talk); rec.Code != 201 {
+		t.Fatalf("own window after three: %d %v", rec.Code, body)
+	}
+
+	if code, v := open(map[string]any{"action": "extend", "hours": 1}); code != 200 || v["open"] != true {
+		t.Fatalf("extend: %d %v", code, v)
+	}
+	// Closing takes the button away at once; a talk being recorded still gets in.
+	if code, v := open(map[string]any{"action": "close"}); code != 200 || v != nil {
+		t.Fatalf("close: %d %v", code, v)
+	}
+	if _, body := do(t, h, "GET", "/v1/coach/open", "", nil); body["open"] != false {
+		t.Fatalf("after closing: %v", body)
+	}
+	if _, me := do(t, h, "GET", "/v1/coach/me", "bob", nil); me["window"] != nil {
+		t.Fatalf("bob after closing: %v", me)
+	}
+	if rec, _ := do(t, h, "POST", "/v1/coach/recordings", "bob", talk); rec.Code != 201 {
+		t.Fatalf("mid-recording when it closed: %d", rec.Code)
+	}
+	c, _ := st.CurrentOpenCall(context.Background())
+	_, _ = st.SetOpenCallClose(context.Background(), c.ID, time.Now().Add(-11*time.Minute))
+	if rec, body := do(t, h, "POST", "/v1/coach/recordings", "bob", talk); rec.Code != 403 || body["code"] != "closed" {
+		t.Fatalf("long closed: %d %v", rec.Code, body)
+	}
+	if code, _ := open(map[string]any{"action": "extend", "hours": 1}); code != 409 {
+		t.Fatalf("extend after close: %d", code)
+	}
+}
