@@ -99,6 +99,17 @@ type UploadWindow struct {
 	MaxUploads int       `json:"maxUploads"`
 	Used       int       `json:"used"`
 	SessionID  int64     `json:"sessionId"` // where the recordings go, 0 for no session
+	OpenCallID int64     `json:"-"`         // 0 when the coach opened it for this person alone
+}
+
+// OpenCall lets everyone with an account record or upload until ClosesAt, at
+// most MaxUploads times each. Everything goes to one session.
+type OpenCall struct {
+	ID         int64     `json:"id"`
+	SessionID  int64     `json:"sessionId"`
+	OpensAt    time.Time `json:"opensAt"`
+	ClosesAt   time.Time `json:"closesAt"`
+	MaxUploads int       `json:"maxUploads"`
 }
 
 // CoachRequest is a signed-in person asking the coach for an upload window.
@@ -155,13 +166,26 @@ type CoachStore interface {
 	// OpenUploadWindow replaces the trainee's window with a new one. An unknown
 	// trainee or session is ErrNotFound.
 	OpenUploadWindow(ctx context.Context, traineeID int64, closesAt time.Time, maxUploads int, sessionID int64) (UploadWindow, error)
-	// CurrentUploadWindow returns the trainee's latest window (open or not).
+	// CurrentUploadWindow returns the latest window the coach opened for this
+	// trainee alone (open or not).
 	CurrentUploadWindow(ctx context.Context, traineeID int64) (UploadWindow, error)
 	SetUploadWindowSession(ctx context.Context, id, sessionID int64) (UploadWindow, error)
 	SetUploadWindowClose(ctx context.Context, id int64, closesAt time.Time) (UploadWindow, error)
 	// TakeUploadSlot counts one upload against an open window. It returns
 	// false when the window has closed or is full.
 	TakeUploadSlot(ctx context.Context, id int64, now time.Time) (bool, error)
+
+	// StartOpenCall closes the one before, if it's still open. An unknown
+	// session is ErrNotFound.
+	StartOpenCall(ctx context.Context, sessionID int64, closesAt time.Time, maxUploads int) (OpenCall, error)
+	// CurrentOpenCall returns the latest open call (open or not).
+	CurrentOpenCall(ctx context.Context) (OpenCall, error)
+	// SetOpenCallClose also moves the closing time of everyone taking part.
+	SetOpenCallClose(ctx context.Context, id int64, closesAt time.Time) (OpenCall, error)
+	// GetOpenCallWindow is this trainee's window under an open call, or
+	// ErrNotFound; JoinOpenCall makes it the first time.
+	GetOpenCallWindow(ctx context.Context, callID, traineeID int64) (UploadWindow, error)
+	JoinOpenCall(ctx context.Context, callID, traineeID int64) (UploadWindow, error)
 
 	AddCoachRequest(ctx context.Context, uid string) error
 	ListCoachRequests(ctx context.Context) ([]CoachRequest, error)

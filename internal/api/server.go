@@ -127,6 +127,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /v1/admin/coach/recordings/{id}", s.requireAdmin(s.adminDeleteRecording))
 	mux.Handle("POST /v1/admin/coach/recordings/{id}/uploaded", s.requireAdmin(s.adminRecordingUploaded))
 	mux.Handle("POST /v1/admin/coach/recordings/{id}/analyze", s.requireAdmin(s.adminRecordingUploaded))
+	mux.Handle("POST /v1/admin/coach/open", s.requireAdmin(s.adminOpenCall))
+	mux.Handle("GET /v1/admin/coach/sessions/{id}/recordings", s.requireAdmin(s.adminListSessionRecordings))
+	mux.HandleFunc("GET /v1/coach/open", s.coachOpen) // anyone: the site shows a button while it's open
 	mux.Handle("GET /v1/coach/me", s.requireUser(s.coachMe))
 	mux.Handle("POST /v1/coach/claim", s.requireUser(s.coachClaim))
 	mux.Handle("POST /v1/coach/request", s.requireUser(s.coachRequest))

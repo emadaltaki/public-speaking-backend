@@ -164,6 +164,42 @@ func TestCoachStoreContract(t *testing.T) {
 				t.Fatal("closed window gave a slot")
 			}
 
+			// Open for everyone.
+			if _, err := st.StartOpenCall(ctx, 999999999, time.Now().Add(time.Hour), 2); err != ErrNotFound {
+				t.Fatalf("open call for unknown session: %v", err)
+			}
+			call, err := st.StartOpenCall(ctx, cs.ID, time.Now().Add(time.Hour), 2)
+			if err != nil || call.SessionID != cs.ID {
+				t.Fatalf("open call: %v %+v", err, call)
+			}
+			if _, err := st.GetOpenCallWindow(ctx, call.ID, a.ID); err != ErrNotFound {
+				t.Fatalf("window before joining: %v", err)
+			}
+			j, err := st.JoinOpenCall(ctx, call.ID, a.ID)
+			if err != nil || j.SessionID != cs.ID || j.OpenCallID != call.ID || j.MaxUploads != 2 {
+				t.Fatalf("join: %v %+v", err, j)
+			}
+			if ok, err := st.TakeUploadSlot(ctx, j.ID, time.Now()); err != nil || !ok {
+				t.Fatalf("call slot: %v %v", err, ok)
+			}
+			if again, err := st.JoinOpenCall(ctx, call.ID, a.ID); err != nil || again.ID != j.ID || again.Used != 1 {
+				t.Fatalf("join again: %v %+v", err, again)
+			}
+			if cur, _ := st.CurrentUploadWindow(ctx, a.ID); cur.ID != w2.ID {
+				t.Fatalf("an open call isn't the person's own window: %+v", cur)
+			}
+			if _, err := st.SetOpenCallClose(ctx, call.ID, time.Now().Add(-time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if ok, _ := st.TakeUploadSlot(ctx, j.ID, time.Now()); ok {
+				t.Fatal("closed call gave a slot")
+			}
+			c2, _ := st.StartOpenCall(ctx, cs.ID, time.Now().Add(time.Hour), 2)
+			c3, _ := st.StartOpenCall(ctx, cs.ID, time.Now().Add(2*time.Hour), 2)
+			if cur, err := st.CurrentOpenCall(ctx); err != nil || cur.ID != c3.ID || cur.ID == c2.ID {
+				t.Fatalf("current call: %v %+v", err, cur)
+			}
+
 			// Requests.
 			_ = st.AddCoachRequest(ctx, uid)
 			_ = st.AddCoachRequest(ctx, uid)

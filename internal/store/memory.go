@@ -29,6 +29,7 @@ type Memory struct {
 	recordings    []Recording
 	invites       map[string]memInvite
 	windows       []UploadWindow
+	calls         []OpenCall
 	requests      map[string]time.Time
 }
 

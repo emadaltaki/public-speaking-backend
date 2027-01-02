@@ -412,7 +412,7 @@ func (m *Memory) CurrentUploadWindow(_ context.Context, traineeID int64) (Upload
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := len(m.windows) - 1; i >= 0; i-- {
-		if m.windows[i].TraineeID == traineeID {
+		if m.windows[i].TraineeID == traineeID && m.windows[i].OpenCallID == 0 {
 			return m.windows[i], nil
 		}
 	}
@@ -462,6 +462,82 @@ func (m *Memory) TakeUploadSlot(_ context.Context, id int64, now time.Time) (boo
 		}
 	}
 	return false, ErrNotFound
+}
+
+func (m *Memory) StartOpenCall(_ context.Context, sessionID int64, closesAt time.Time, maxUploads int) (OpenCall, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if sessionID == 0 || !m.hasSession(sessionID) {
+		return OpenCall{}, ErrNotFound
+	}
+	now := time.Now().UTC()
+	if n := len(m.calls); n > 0 && now.Before(m.calls[n-1].ClosesAt) {
+		m.closeCall(n-1, now)
+	}
+	c := OpenCall{ID: m.id(), SessionID: sessionID, OpensAt: now, ClosesAt: closesAt, MaxUploads: maxUploads}
+	m.calls = append(m.calls, c)
+	return c, nil
+}
+
+func (m *Memory) closeCall(i int, at time.Time) {
+	m.calls[i].ClosesAt = at
+	for j := range m.windows {
+		if m.windows[j].OpenCallID == m.calls[i].ID {
+			m.windows[j].ClosesAt = at
+		}
+	}
+}
+
+func (m *Memory) CurrentOpenCall(context.Context) (OpenCall, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.calls) == 0 {
+		return OpenCall{}, ErrNotFound
+	}
+	return m.calls[len(m.calls)-1], nil
+}
+
+func (m *Memory) SetOpenCallClose(_ context.Context, id int64, closesAt time.Time) (OpenCall, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.calls {
+		if m.calls[i].ID == id {
+			m.closeCall(i, closesAt)
+			return m.calls[i], nil
+		}
+	}
+	return OpenCall{}, ErrNotFound
+}
+
+func (m *Memory) callWindow(callID, traineeID int64) (UploadWindow, error) {
+	for _, w := range m.windows {
+		if w.OpenCallID == callID && w.TraineeID == traineeID {
+			return w, nil
+		}
+	}
+	return UploadWindow{}, ErrNotFound
+}
+
+func (m *Memory) GetOpenCallWindow(_ context.Context, callID, traineeID int64) (UploadWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.callWindow(callID, traineeID)
+}
+
+func (m *Memory) JoinOpenCall(_ context.Context, callID, traineeID int64) (UploadWindow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w, err := m.callWindow(callID, traineeID); err == nil {
+		return w, nil
+	}
+	for _, c := range m.calls {
+		if c.ID == callID && m.traineeIndex(traineeID) >= 0 {
+			w := UploadWindow{ID: m.id(), TraineeID: traineeID, OpensAt: time.Now().UTC(), ClosesAt: c.ClosesAt, MaxUploads: c.MaxUploads, SessionID: c.SessionID, OpenCallID: c.ID}
+			m.windows = append(m.windows, w)
+			return w, nil
+		}
+	}
+	return UploadWindow{}, ErrNotFound
 }
 
 func (m *Memory) AddCoachRequest(_ context.Context, uid string) error {

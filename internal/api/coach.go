@@ -30,9 +30,12 @@ const (
 	inviteTTL          = 24 * time.Hour
 	uploadWindowLength = time.Hour
 	uploadWindowMax    = 3
-	playLinkTTL        = 2 * time.Hour
-	uploadLinkTTL      = 2 * time.Hour
-	coachLang          = "en" // coach sessions are in English
+	openCallMaxHours   = 24
+	// Someone in the middle of recording when it closes can still send it.
+	openCallGrace = 10 * time.Minute
+	playLinkTTL   = 2 * time.Hour
+	uploadLinkTTL = 2 * time.Hour
+	coachLang     = "en" // coach sessions are in English
 )
 
 var coachContentTypes = map[string]map[string]string{
@@ -350,6 +353,7 @@ func (s *Server) adminCoachOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sessions": sessions, "trainees": views, "requests": requests, "storageReady": s.cfg.Media != nil,
+		"open": s.openCallView(ctx, recs),
 	})
 }
 
@@ -834,6 +838,152 @@ func (s *Server) adminListTraineeRecordings(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"trainee": s.adminTraineeView(r.Context(), t, recs, s.attendanceOf(r.Context(), t.ID)), "recordings": out})
 }
 
+// GET /v1/admin/coach/sessions/{id}/recordings: everyone's talks from one
+// session, newest first, with who each one is.
+func (s *Server) adminListSessionRecordings(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, ok := pathID(r)
+	if !ok {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	trainees, err := s.store.ListTrainees(ctx)
+	if err != nil {
+		s.serverError(w, "list trainees", err)
+		return
+	}
+	names := map[int64]string{}
+	for _, t := range trainees {
+		names[t.ID] = strings.TrimSpace(t.FirstName + " " + t.LastName)
+	}
+	recs, err := s.store.ListRecordings(ctx, 0)
+	if err != nil {
+		s.serverError(w, "list recordings", err)
+		return
+	}
+	out := []adminRecording{}
+	for _, rec := range recs {
+		if rec.SessionID == nil || *rec.SessionID != id || (rec.Status == store.RecUploading && time.Since(rec.CreatedAt) > 3*time.Hour) {
+			continue
+		}
+		v := adminRecording{Recording: rec, TraineeName: names[rec.TraineeID], Score: scoreOf(rec)}
+		v.AI, v.Feedback = nil, nil
+		if s.cfg.Media != nil && rec.Status != store.RecUploading {
+			if u, err := s.cfg.Media.ReadURL(rec.Object, playLinkTTL); err == nil {
+				v.PlayURL = u
+			}
+		}
+		out = append(out, v)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recordings": out})
+}
+
+// ------------------------------------------------------------ open for everyone
+
+type openCallView struct {
+	Open         bool      `json:"open"`
+	OpensAt      time.Time `json:"opensAt"`
+	ClosesAt     time.Time `json:"closesAt"`
+	SessionID    int64     `json:"sessionId"`
+	SessionTitle string    `json:"sessionTitle"`
+	Received     int       `json:"received"` // sent from people's phones since it opened
+}
+
+// openCallView is what the coach sees: the open call, or nil when none is.
+func (s *Server) openCallView(ctx context.Context, recs []store.Recording) *openCallView {
+	c, err := s.store.CurrentOpenCall(ctx)
+	if err != nil || !time.Now().Before(c.ClosesAt) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.log.Error("current open call", "err", err)
+		}
+		return nil
+	}
+	v := &openCallView{Open: true, OpensAt: c.OpensAt, ClosesAt: c.ClosesAt, SessionID: c.SessionID, SessionTitle: s.sessionsByID(ctx)[c.SessionID].Title}
+	for _, r := range recs {
+		if r.UploadedBy == "trainee" && r.SessionID != nil && *r.SessionID == c.SessionID && r.Status != store.RecUploading && !r.CreatedAt.Before(c.OpensAt) {
+			v.Received++
+		}
+	}
+	return v
+}
+
+// POST /v1/admin/coach/open {"action": open|extend|close, "sessionId", "hours"}:
+// lets everyone with an account record or upload for some hours. Everything
+// they send goes to the session.
+func (s *Server) adminOpenCall(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Action    string `json:"action"`
+		SessionID int64  `json:"sessionId"`
+		Hours     int    `json:"hours"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	ctx, now := r.Context(), time.Now().UTC()
+	if in.Action != "close" && (in.Hours < 1 || in.Hours > openCallMaxHours) {
+		writeError(w, http.StatusBadRequest, "pick 1 to 24 hours")
+		return
+	}
+	length := time.Duration(in.Hours) * time.Hour
+	var err error
+	if in.Action == "open" {
+		if !s.coachReady(w) {
+			return
+		}
+		if in.SessionID <= 0 {
+			writeError(w, http.StatusBadRequest, "pick a session first")
+			return
+		}
+		_, err = s.store.StartOpenCall(ctx, in.SessionID, now.Add(length), uploadWindowMax)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+	} else if in.Action == "extend" || in.Action == "close" {
+		var c store.OpenCall
+		c, err = s.store.CurrentOpenCall(ctx)
+		if open := err == nil && now.Before(c.ClosesAt); open && in.Action == "close" {
+			_, err = s.store.SetOpenCallClose(ctx, c.ID, now)
+		} else if open {
+			closes := c.ClosesAt.Add(length)
+			if limit := now.Add(openCallMaxHours * time.Hour); closes.After(limit) {
+				closes = limit
+			}
+			_, err = s.store.SetOpenCallClose(ctx, c.ID, closes)
+		} else if in.Action == "extend" && (err == nil || errors.Is(err, store.ErrNotFound)) {
+			coachError(w, http.StatusConflict, "closed", "it has already closed: open it again")
+			return
+		} else if errors.Is(err, store.ErrNotFound) {
+			err = nil // nothing to close
+		}
+	} else {
+		writeError(w, http.StatusBadRequest, "action must be open, extend or close")
+		return
+	}
+	if err != nil {
+		s.serverError(w, "open call", err)
+		return
+	}
+	recs, _ := s.store.ListRecordings(ctx, 0)
+	writeJSON(w, http.StatusOK, map[string]any{"open": s.openCallView(ctx, recs)})
+}
+
+// GET /v1/coach/open: whether everyone can record right now. Visitors see it
+// too, so they can sign up and take part.
+func (s *Server) coachOpen(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"open": false}
+	c, err := s.store.CurrentOpenCall(r.Context())
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, "current open call", err)
+		return
+	}
+	if err == nil && time.Now().Before(c.ClosesAt) && s.cfg.Media != nil {
+		out = map[string]any{"open": true, "closesAt": c.ClosesAt, "sessionTitle": s.sessionsByID(r.Context())[c.SessionID].Title}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
+}
+
 type newRecording struct {
 	TraineeID       int64   `json:"traineeId"`
 	SessionID       int64   `json:"sessionId"`
@@ -1214,6 +1364,18 @@ func (s *Server) coachMe(w http.ResponseWriter, r *http.Request) {
 			out["requested"] = true
 		}
 	}
+	now := time.Now()
+	call, err := s.store.CurrentOpenCall(ctx)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.serverError(w, "current open call", err)
+		return
+	}
+	everyone := err == nil && now.Before(call.ClosesAt) && s.cfg.Media != nil
+	if everyone {
+		// No window of their own until they send something.
+		out["window"] = viewWindow(store.UploadWindow{ClosesAt: call.ClosesAt, MaxUploads: call.MaxUploads, SessionID: call.SessionID}, now)
+		out["openFor"] = s.sessionsByID(ctx)[call.SessionID].Title
+	}
 	t, err := s.store.GetTraineeByUID(ctx, u.UID)
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusOK, out)
@@ -1224,8 +1386,19 @@ func (s *Server) coachMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out["linked"], out["firstName"] = true, t.FirstName
+	sentAll := false
+	if everyone {
+		if win, err := s.store.GetOpenCallWindow(ctx, call.ID, t.ID); err == nil {
+			out["window"] = viewWindow(win, now)
+			sentAll = win.Used >= win.MaxUploads
+		}
+	}
 	if win, err := s.store.CurrentUploadWindow(ctx, t.ID); err == nil {
-		out["window"] = viewWindow(win, time.Now())
+		own := viewWindow(win, now)
+		if !everyone || (sentAll && own.Open) {
+			out["window"] = own
+			delete(out, "openFor")
+		}
 	}
 	recs, err := s.store.ListRecordings(ctx, t.ID)
 	if err != nil {
@@ -1319,6 +1492,10 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u := userFrom(r.Context())
+	done, full := s.openCallRecording(w, r, *u, in, ext)
+	if done {
+		return
+	}
 	t, err := s.store.GetTraineeByUID(r.Context(), u.UID)
 	if errors.Is(err, store.ErrNotFound) {
 		coachError(w, http.StatusForbidden, "locked", "ask your coach to open recording for you")
@@ -1330,6 +1507,10 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 	}
 	win, err := s.store.CurrentUploadWindow(r.Context(), t.ID)
 	if errors.Is(err, store.ErrNotFound) {
+		if full {
+			coachError(w, http.StatusForbidden, "full", "you've sent the most recordings for now")
+			return
+		}
 		coachError(w, http.StatusForbidden, "closed", "recording is closed: ask your coach to open it again")
 		return
 	}
@@ -1344,7 +1525,7 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 	}
 	if !took {
 		code, msg := "closed", "recording is closed: ask your coach to open it again"
-		if time.Now().Before(win.ClosesAt) {
+		if full || time.Now().Before(win.ClosesAt) {
 			code, msg = "full", "you've sent the most recordings for this hour: ask your coach for more"
 		}
 		coachError(w, http.StatusForbidden, code, msg)
@@ -1352,6 +1533,49 @@ func (s *Server) coachNewRecording(w http.ResponseWriter, r *http.Request) {
 	}
 	in.TraineeID, in.SessionID = t.ID, win.SessionID
 	s.createRecording(w, r, in, ext, "trainee")
+}
+
+// openCallRecording starts an upload while recording is open for everyone,
+// making the person's attendee profile the first time. done means it
+// answered; full means they've already sent the most they can.
+func (s *Server) openCallRecording(w http.ResponseWriter, r *http.Request, u store.User, in newRecording, ext string) (done, full bool) {
+	ctx := r.Context()
+	call, err := s.store.CurrentOpenCall(ctx)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, false
+	}
+	if err != nil {
+		s.serverError(w, "current open call", err)
+		return true, false
+	}
+	at := time.Now().Add(-openCallGrace)
+	if !at.Before(call.ClosesAt) {
+		return false, false
+	}
+	t, err := s.traineeForUser(ctx, u)
+	if err != nil {
+		s.serverError(w, "trainee for open call", err)
+		return true, false
+	}
+	win, err := s.store.JoinOpenCall(ctx, call.ID, t.ID)
+	if err != nil {
+		s.serverError(w, "join open call", err)
+		return true, false
+	}
+	took, err := s.store.TakeUploadSlot(ctx, win.ID, at)
+	if err != nil {
+		s.serverError(w, "take upload slot", err)
+		return true, false
+	}
+	if !took {
+		return false, true
+	}
+	if err := s.store.DeleteCoachRequest(ctx, u.UID); err != nil {
+		s.log.Error("delete coach request", "err", err)
+	}
+	in.TraineeID, in.SessionID = t.ID, call.SessionID
+	s.createRecording(w, r, in, ext, "trainee")
+	return true, false
 }
 
 // ownRecording loads one of the signed-in attendee's recordings.
